@@ -3,6 +3,7 @@
 mod field;
 mod http;
 mod page;
+mod password;
 
 pub mod role;
 
