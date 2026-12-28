@@ -15,7 +15,9 @@ mod session;
 
 use sqlx::PgPool;
 
+pub use auth::scope::Scope;
 pub use config::{Config, Limits, Registration};
+pub use http::guard::{AuthLayer, Guard, can, signed_in};
 pub use ipnet::IpNet;
 pub use kit::{AccountError, Kit, SetupError};
 pub use mail::{MailError, Mailer};

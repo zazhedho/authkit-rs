@@ -10,13 +10,20 @@ use std::{
 use axum::http::Uri;
 use redis::aio::ConnectionManager;
 use sqlx::PgPool;
+#[cfg(feature = "testing")]
+use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
+#[cfg(feature = "testing")]
+use crate::auth::scope::Scope;
 use crate::{
+    auth::token::Tokens,
     config::{Config, Registration},
     field::{normalize_email, normalize_name},
+    http::guard::{AuthLayer, Authenticator},
     password::{hasher::Hasher, policy::check},
     role::SUPERADMIN,
+    session::store::Sessions,
     user::{NewUser, store as user_store},
 };
 
@@ -105,8 +112,9 @@ impl StdError for AccountError {
 #[derive(Clone)]
 pub struct Kit {
     config: Config,
-    pool: PgPool,
-    redis: ConnectionManager,
+    pool: Option<PgPool>,
+    redis: Option<ConnectionManager>,
+    authenticator: Arc<Authenticator>,
     mailer: Option<Arc<dyn crate::mail::Mailer>>,
     hasher: Hasher,
     warned_non_noeviction: Arc<AtomicBool>,
@@ -138,19 +146,59 @@ impl Kit {
         {
             return Err(SetupError::InvalidResetUrl);
         }
+        let tokens = Tokens::new(&config).map_err(|_| SetupError::ShortSecret)?;
+        let sessions = Sessions::new(&config, redis.clone());
+        let authenticator = Arc::new(Authenticator::new(&config, tokens, sessions, pool.clone()));
 
         Ok(Self {
             config,
-            pool,
-            redis,
+            pool: Some(pool),
+            redis: Some(redis),
+            authenticator,
             mailer,
             hasher: Hasher::new(4),
             warned_non_noeviction: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    #[cfg(feature = "testing")]
+    pub fn for_test(scope: Option<Scope>) -> Self {
+        let mut config = Config::new("authkit-test", "authkit-test-secret-long-enough-000");
+        config.registration = Registration::Closed;
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://authkit@127.0.0.1:1/authkit")
+            .ok();
+        let redis = tokio::runtime::Handle::try_current()
+            .ok()
+            .and_then(|_| redis::Client::open("redis://127.0.0.1:1/0").ok())
+            .and_then(|client| {
+                client
+                    .get_connection_manager_lazy(redis::aio::ConnectionManagerConfig::new())
+                    .ok()
+            });
+
+        Self {
+            authenticator: Arc::new(Authenticator::for_test(&config, scope)),
+            config,
+            pool,
+            redis,
+            mailer: None,
+            hasher: Hasher::new(4),
+            warned_non_noeviction: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn layer(&self) -> AuthLayer {
+        AuthLayer::new(Arc::clone(&self.authenticator))
+    }
+
     pub async fn ping(&self) -> Result<(), redis::RedisError> {
-        let mut connection = self.redis.clone();
+        let Some(redis) = &self.redis else {
+            return Err(redis::RedisError::from(std::io::Error::other(
+                "test Kit has no Redis connection",
+            )));
+        };
+        let mut connection = redis.clone();
         redis::cmd("PING")
             .query_async::<String>(&mut connection)
             .await?;
@@ -194,8 +242,13 @@ impl Kit {
                 AccountError::Internal(source)
             })?;
 
+        let Some(pool) = &self.pool else {
+            return Err(AccountError::Internal(Box::new(std::io::Error::other(
+                "test Kit has no database pool",
+            ))));
+        };
         user_store::insert(
-            &self.pool,
+            pool,
             &NewUser {
                 name,
                 email,

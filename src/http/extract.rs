@@ -1,9 +1,9 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, future::Future};
 
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::header::HeaderName;
-use axum::http::{StatusCode, request::Parts};
+use axum::http::{HeaderMap, StatusCode, request::Parts};
 use axum::middleware::Next;
 use axum::response::Response;
 use uuid::Uuid;
@@ -40,13 +40,27 @@ where
 }
 
 pub(crate) async fn log_id_middleware(request: Request, next: Next) -> Response {
-    let id = request
-        .headers()
+    let id = request_log_id(request.headers());
+    REQUEST_ID.scope(id, next.run(request)).await
+}
+
+pub(crate) fn request_log_id(headers: &HeaderMap) -> Uuid {
+    headers
         .get(REQUEST_ID_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| Uuid::parse_str(value).ok())
-        .unwrap_or_else(Uuid::new_v4);
-    REQUEST_ID.scope(id, next.run(request)).await
+        .unwrap_or_else(Uuid::new_v4)
+}
+
+pub(crate) async fn with_request_log_id<F>(id: Uuid, future: F) -> F::Output
+where
+    F: Future,
+{
+    if REQUEST_ID.try_with(|_| ()).is_ok() {
+        future.await
+    } else {
+        REQUEST_ID.scope(id, future).await
+    }
 }
 
 impl From<JsonRejection> for Error {
@@ -74,6 +88,7 @@ impl From<PathRejection> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::response::REQUEST_ID;
     use crate::http::testing::{ID, request, send};
     use axum::extract::DefaultBodyLimit;
     use axum::http::Method;
@@ -130,6 +145,22 @@ mod tests {
                 .is_some_and(|id| Uuid::parse_str(id).is_ok())
         );
         assert!(!reply.headers.contains_key("x-request-id"));
+    }
+
+    #[tokio::test]
+    async fn nested_request_log_id_uses_the_active_id() {
+        let active = Uuid::new_v4();
+        let replacement = Uuid::new_v4();
+        let actual = REQUEST_ID
+            .scope(active, async {
+                super::with_request_log_id(replacement, async {
+                    crate::http::response::request_id()
+                })
+                .await
+            })
+            .await;
+
+        assert_eq!(actual, active);
     }
 
     #[tokio::test]
