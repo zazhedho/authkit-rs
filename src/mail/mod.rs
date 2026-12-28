@@ -2,11 +2,11 @@ use std::{error::Error, fmt, time::Duration};
 
 use async_trait::async_trait;
 
-pub struct MailError(Box<dyn Error + Send + Sync + 'static>);
+pub struct MailError(&'static str);
 
 impl MailError {
-    pub fn new(error: impl Error + Send + Sync + 'static) -> Self {
-        Self(Box::new(error))
+    pub const fn new(reason: &'static str) -> Self {
+        Self(reason)
     }
 }
 
@@ -18,15 +18,11 @@ impl fmt::Debug for MailError {
 
 impl fmt::Display for MailError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("mail operation failed")
+        write!(formatter, "mail operation failed: {}", self.0)
     }
 }
 
-impl Error for MailError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&*self.0)
-    }
-}
+impl Error for MailError {}
 
 #[async_trait]
 pub trait Mailer: Send + Sync {

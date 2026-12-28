@@ -3,10 +3,7 @@ mod common;
 use std::{error::Error, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use authkit::{
-    AccountError, Config, Kit, Registration, SetupError,
-    mail::{MailError, Mailer},
-};
+use authkit::{AccountError, Config, Kit, MailError, Mailer, Registration, SetupError};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -161,6 +158,31 @@ async fn create_superadmin_normalizes_email_and_never_promotes_an_existing_user(
             .await,
         Err(AccountError::Invalid(_))
     ));
+
+    let rejected_email = "private-invalid-email";
+    let email_error = kit
+        .create_superadmin("Operations", rejected_email, "Strong@Pass9")
+        .await
+        .err()
+        .ok_or("invalid email was accepted")?;
+    assert!(!email_error.to_string().contains(rejected_email));
+
+    let rejected_password = "weak-password-private";
+    let password_error = kit
+        .create_superadmin("Operations", "private@example.test", rejected_password)
+        .await
+        .err()
+        .ok_or("weak password was accepted")?;
+    assert!(!password_error.to_string().contains(rejected_password));
+
+    pool.close().await;
+    let database_error = kit
+        .create_superadmin("Operations", "database@example.test", "Strong@Pass9")
+        .await
+        .err()
+        .ok_or("closed database was accepted")?;
+    assert!(matches!(database_error, AccountError::Database(_)));
+    assert!(std::error::Error::source(&database_error).is_some());
 
     Ok(())
 }

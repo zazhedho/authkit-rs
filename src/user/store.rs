@@ -1,12 +1,9 @@
 use sqlx::PgExecutor;
 use uuid::Uuid;
 
-use super::{Credentials, Identity, NewUser};
+use crate::{field::FieldError, http::error::Error};
 
-pub(crate) enum Error {
-    Conflict(&'static str),
-    Database(sqlx::Error),
-}
+use super::{Credentials, Identity, NewUser};
 
 pub(crate) async fn identity(
     db: impl PgExecutor<'_>,
@@ -82,9 +79,13 @@ pub(crate) async fn insert(db: impl PgExecutor<'_>, user: &NewUser) -> Result<Uu
                 .and_then(|database_error| database_error.constraint())
                 == Some("users_email_key") =>
         {
-            Err(Error::Conflict("email"))
+            Err(Error::Conflict(FieldError {
+                field: "email",
+                code: "conflict",
+                message: "email is already used".to_owned(),
+            }))
         }
-        Err(error) => Err(Error::Database(error)),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -111,8 +112,9 @@ pub(crate) async fn set_password(
 mod tests {
     use std::error::Error;
 
-    use super::{credentials, identity, set_password};
+    use super::{credentials, identity, insert, set_password};
     use crate::role::{ADMIN, SUPERADMIN, USER};
+    use crate::user::NewUser;
     use sqlx::PgPool;
     use uuid::Uuid;
 
@@ -195,6 +197,29 @@ mod tests {
             .fetch_one(&pool)
             .await?;
         assert_eq!(hash, "new-hash");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn duplicate_email_is_a_field_conflict(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        crate::migrate(&pool).await?;
+        let user = NewUser {
+            name: "Test User".to_owned(),
+            email: "duplicate@example.test".to_owned(),
+            password_hash: "test-hash".to_owned(),
+            role_id: USER,
+        };
+        assert!(insert(&pool, &user).await.is_ok());
+
+        let duplicate = insert(&pool, &user).await;
+        let Err(crate::http::error::Error::Conflict(error)) = duplicate else {
+            return Err("duplicate email was not reported as a field conflict".into());
+        };
+        assert_eq!(error.field, "email");
+        assert_eq!(error.code, "conflict");
+        assert_eq!(error.message, "email is already used");
         Ok(())
     }
 }

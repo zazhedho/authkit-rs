@@ -16,7 +16,7 @@ use crate::{
     config::{Config, Registration},
     field::{normalize_email, normalize_name},
     password::{hasher::Hasher, policy::check},
-    role::store as role_store,
+    role::SUPERADMIN,
     user::{NewUser, store as user_store},
 };
 
@@ -81,7 +81,7 @@ impl fmt::Debug for AccountError {
 impl fmt::Display for AccountError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Invalid(_) => "account input is invalid",
+            Self::Invalid(message) => message,
             Self::EmailTaken => "email is already in use",
             Self::NotFound => "account or role was not found",
             Self::Database(_) => "database operation failed",
@@ -91,7 +91,16 @@ impl fmt::Display for AccountError {
     }
 }
 
-impl StdError for AccountError {}
+impl StdError for AccountError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::Redis(error) => Some(error),
+            Self::Internal(error) => Some(&**error),
+            Self::Invalid(_) | Self::EmailTaken | Self::NotFound => None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Kit {
@@ -172,10 +181,6 @@ impl Kit {
         let email = normalize_email(email).map_err(|error| AccountError::Invalid(error.message))?;
         check("password", password, &name, &email)
             .map_err(|error| AccountError::Invalid(error.message))?;
-        let role_id = role_store::id_by_name(&self.pool, "superadmin")
-            .await
-            .map_err(AccountError::Database)?
-            .ok_or(AccountError::NotFound)?;
         let password_hash = self
             .hasher
             .hash(password.to_owned())
@@ -195,16 +200,18 @@ impl Kit {
                 name,
                 email,
                 password_hash,
-                role_id,
+                role_id: SUPERADMIN,
             },
         )
         .await
         .map_err(|error| match error {
-            user_store::Error::Conflict("email") => AccountError::EmailTaken,
-            user_store::Error::Conflict(_) => {
-                AccountError::Invalid("account conflicts with existing data".to_owned())
-            }
-            user_store::Error::Database(error) => AccountError::Database(error),
+            crate::http::error::Error::Conflict(_) => AccountError::EmailTaken,
+            crate::http::error::Error::Internal(source) => match source.downcast::<sqlx::Error>() {
+                Ok(error) => AccountError::Database(*error),
+                Err(source) => AccountError::Internal(source),
+            },
+            crate::http::error::Error::Unavailable(source) => AccountError::Internal(source),
+            _ => AccountError::Internal(Box::new(std::io::Error::other("user insertion failed"))),
         })
     }
 }
@@ -255,13 +262,34 @@ mod tests {
 
     #[test]
     fn hides_mail_error_sources_from_debug_and_display() {
-        let secret = "recipient@example.test";
-        let mail_error = crate::mail::MailError::new(std::io::Error::other(secret));
-        assert!(!format!("{mail_error:?}").contains(secret));
-        assert!(!mail_error.to_string().contains(secret));
+        let mail_error = crate::mail::MailError::new("smtp transport unavailable");
+        assert_eq!(
+            mail_error.to_string(),
+            "mail operation failed: smtp transport unavailable"
+        );
+        assert!(std::error::Error::source(&mail_error).is_none());
+    }
 
-        let account_error = super::AccountError::Internal(Box::new(std::io::Error::other(secret)));
-        assert!(!format!("{account_error:?}").contains(secret));
-        assert!(!account_error.to_string().contains(secret));
+    #[test]
+    fn account_errors_display_input_messages_and_expose_operational_causes() {
+        use std::error::Error;
+
+        let invalid = super::AccountError::Invalid("email is invalid".to_owned());
+        assert_eq!(invalid.to_string(), "email is invalid");
+
+        let database = super::AccountError::Database(sqlx::Error::RowNotFound);
+        assert_eq!(database.to_string(), "database operation failed");
+        assert!(database.source().is_some());
+
+        let redis = super::AccountError::Redis(redis::RedisError::from(std::io::Error::other(
+            "redis unavailable",
+        )));
+        assert_eq!(redis.to_string(), "Redis operation failed");
+        assert!(redis.source().is_some());
+
+        let internal =
+            super::AccountError::Internal(Box::new(std::io::Error::other("internal failure")));
+        assert_eq!(internal.to_string(), "internal account operation failed");
+        assert!(internal.source().is_some());
     }
 }
