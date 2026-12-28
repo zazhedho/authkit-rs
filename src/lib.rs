@@ -6,12 +6,13 @@ mod page;
 mod password;
 mod user;
 
+mod auth;
 mod config;
 mod kit;
 mod mail;
 pub mod role;
+mod session;
 
-use jsonwebtoken as _;
 use sqlx::PgPool;
 
 pub use config::{Config, Limits, Registration};

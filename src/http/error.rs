@@ -123,7 +123,11 @@ impl From<sqlx::Error> for Error {
 
 impl From<redis::RedisError> for Error {
     fn from(error: redis::RedisError) -> Self {
-        Self::Unavailable(Box::new(error))
+        if crate::session::store::is_internal_error(&error) {
+            Self::Internal(Box::new(error))
+        } else {
+            Self::Unavailable(Box::new(error))
+        }
     }
 }
 
