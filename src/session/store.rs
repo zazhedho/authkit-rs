@@ -805,18 +805,24 @@ mod tests {
             .arg(120_000)
             .query_async::<i64>(&mut redis)
             .await?;
-        let before_ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
+        let before_expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
         context.sessions.touch(&session).await?;
-        let after_ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
+        let after_expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
         let updated: i64 = redis::cmd("HGET")
             .arg(&key)
             .arg("last_activity")
             .query_async(&mut redis)
             .await?;
-        assert!(before_ttl > 0 && after_ttl > 0);
-        assert!(
-            after_ttl <= before_ttl,
-            "touch must not extend the session TTL"
+        assert!(before_expiry > 0);
+        assert_eq!(
+            after_expiry, before_expiry,
+            "touch must preserve the absolute session expiry"
         );
         assert!(updated > stale);
         context.sessions.touch(&session).await?;
