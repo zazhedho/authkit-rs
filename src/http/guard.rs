@@ -46,7 +46,13 @@ pub(crate) struct Authenticator {
     sessions: Sessions,
     pool: PgPool,
     #[cfg(feature = "testing")]
-    test_scope: Option<Scope>,
+    test_mode: Option<TestMode>,
+}
+
+#[cfg(feature = "testing")]
+enum TestMode {
+    SignedOut,
+    SignedIn(Scope),
 }
 
 #[derive(Clone)]
@@ -66,19 +72,25 @@ impl Authenticator {
             sessions,
             pool,
             #[cfg(feature = "testing")]
-            test_scope: None,
+            test_mode: None,
         }
     }
 
     #[cfg(feature = "testing")]
     pub(crate) fn set_test_scope(&mut self, scope: Option<Scope>) {
-        self.test_scope = scope;
+        self.test_mode = Some(match scope {
+            Some(scope) => TestMode::SignedIn(scope),
+            None => TestMode::SignedOut,
+        });
     }
 
     pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Scope, Error> {
         #[cfg(feature = "testing")]
-        if let Some(scope) = &self.test_scope {
-            return Ok(scope.clone());
+        if let Some(mode) = &self.test_mode {
+            return match mode {
+                TestMode::SignedOut => Err(Error::Unauthorized),
+                TestMode::SignedIn(scope) => Ok(scope.clone()),
+            };
         }
 
         let token = bearer_token(headers).ok_or(Error::Unauthorized)?;
@@ -739,5 +751,30 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         assert!(called_ready.load(Ordering::Relaxed));
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn signed_out_test_kit_rejects_a_token_signed_with_the_test_secret() -> TestResult {
+        let kit = Kit::for_test(None);
+        let config = Config::new("authkit-test", "authkit-test-secret-long-enough-000");
+        let tokens = Tokens::new(&config).map_err(|_| io::Error::other("token setup failed"))?;
+        let token = tokens
+            .sign(Uuid::new_v4(), Uuid::new_v4(), 0)
+            .map_err(|_| io::Error::other("token signing failed"))?;
+        let app = Router::new()
+            .route(
+                "/",
+                get(|_: Scope| async { StatusCode::OK }).route_layer(signed_in()),
+            )
+            .layer(kit.layer());
+        let mut request = request(Method::GET, "/", Some(ID), "");
+        request.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}"))?,
+        );
+
+        assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+        Ok(())
     }
 }
