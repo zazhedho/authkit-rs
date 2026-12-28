@@ -1,0 +1,12 @@
+[package]
+name = "authkit-consumer-proof"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace]
+
+[dependencies]
+authkit = { path = "../.." }
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }

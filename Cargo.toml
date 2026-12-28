@@ -1,0 +1,23 @@
+[package]
+name = "authkit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[features]
+default = []
+testing = []
+
+[dependencies]
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "sqlx-toml", "time", "tls-rustls-ring-webpki", "uuid"] }
+uuid = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
