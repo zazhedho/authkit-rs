@@ -67,6 +67,47 @@ pub(crate) fn normalize_email(raw: &str) -> Result<String, FieldError> {
     Ok(normalized)
 }
 
+pub(crate) fn normalize_name(raw: &str) -> Result<String, FieldError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(FieldError::required("name"));
+    }
+    if name.chars().count() > 100 {
+        return Err(FieldError::too_long("name", 100));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(FieldError::invalid_format(
+            "name",
+            "must not contain control characters",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::normalize_name;
+
+    #[test]
+    fn trims_and_accepts_names_up_to_one_hundred_characters() {
+        assert_eq!(
+            normalize_name("  Budi Santoso  ").as_deref(),
+            Ok("Budi Santoso")
+        );
+        assert!(normalize_name(&"é".repeat(100)).is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_long_and_control_character_names() {
+        for bad in ["", " \t ", "Budi\nSantoso", &"a".repeat(101)] {
+            assert_eq!(
+                normalize_name(bad).map_err(|error| error.field),
+                Err("name")
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
