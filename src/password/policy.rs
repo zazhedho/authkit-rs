@@ -89,7 +89,7 @@ fn contains_personal_info(password: &str, name: &str, email: &str) -> bool {
         return true;
     }
     if name
-        .split(|character: char| !character.is_alphanumeric())
+        .split(|character: char| !character.is_alphabetic() && !character.is_ascii_digit())
         .any(|part| contains_folded(&password, part))
     {
         return true;
@@ -109,8 +109,8 @@ fn case_fold(value: &str) -> String {
 
 fn contains_sequence(password: &str) -> bool {
     password
-        .to_lowercase()
         .chars()
+        .map(|character| character.to_lowercase().next().unwrap_or(character))
         .collect::<Vec<_>>()
         .windows(3)
         .any(|window| {
@@ -203,6 +203,24 @@ mod tests {
         assert!(result.is_err());
         if let Err(error) = result {
             assert_eq!(error.code, "weak_password");
+            assert!(error.message.contains("personal"));
+        }
+    }
+
+    #[test]
+    fn sequential_detection_uses_simple_lowercase_mapping() {
+        let result = check("password", "İjkA#7yz", "Budi Santoso", "ava@example.com");
+        assert!(result.is_err());
+        if let Err(error) = result {
+            assert!(error.message.contains("sequential"));
+        }
+    }
+
+    #[test]
+    fn name_parts_split_on_non_ascii_digits() {
+        let result = check("password", "Budi#79x", "Budi²Santoso", "ava@example.com");
+        assert!(result.is_err());
+        if let Err(error) = result {
             assert!(error.message.contains("personal"));
         }
     }
