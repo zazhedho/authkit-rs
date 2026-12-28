@@ -5,6 +5,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, KeyInit, Mac};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,10 +26,10 @@ pub(crate) struct Claims {
 
 pub(crate) struct Tokens {
     app_name: String,
-    jwt_secret: String,
     access_ttl: Duration,
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
+    otp_key: [u8; 32],
 }
 
 impl Tokens {
@@ -37,13 +38,17 @@ impl Tokens {
             .map_err(|error| Error::Internal(Box::new(error)))?;
         let decoding_key = DecodingKey::from_secret(config.jwt_secret.as_bytes())
             .map_err(|error| Error::Internal(Box::new(error)))?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(config.jwt_secret.as_bytes())
+            .map_err(|error| Error::Internal(Box::new(error)))?;
+        mac.update(b"authkit otp v1");
+        let otp_key = mac.finalize().into_bytes().into();
 
         Ok(Self {
             app_name: config.app_name.clone(),
-            jwt_secret: config.jwt_secret.clone(),
             access_ttl: config.access_ttl,
             encoding_key,
             decoding_key,
+            otp_key,
         })
     }
 
@@ -85,7 +90,7 @@ impl Tokens {
     }
 
     pub(crate) fn otp_key(&self) -> [u8; 32] {
-        hmac_sha256(self.jwt_secret.as_bytes(), b"authkit otp v1")
+        self.otp_key
     }
 }
 
@@ -148,31 +153,6 @@ fn internal(error: impl StdError + Send + Sync + 'static) -> Error {
     Error::Internal(Box::new(error))
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut normalized = [0u8; 64];
-    if key.len() > normalized.len() {
-        let digest = Sha256::digest(key);
-        normalized[..digest.len()].copy_from_slice(&digest);
-    } else {
-        normalized[..key.len()].copy_from_slice(key);
-    }
-
-    let mut inner_pad = [0x36u8; 64];
-    let mut outer_pad = [0x5cu8; 64];
-    for (index, byte) in normalized.iter().enumerate() {
-        inner_pad[index] ^= *byte;
-        outer_pad[index] ^= *byte;
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(message);
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner.finalize());
-    outer.finalize().into()
-}
-
 fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
     bytes
         .as_ref()
@@ -186,11 +166,13 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hmac::{Hmac, KeyInit, Mac};
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use serde_json::{Value, json};
+    use sha2::Sha256;
     use uuid::Uuid;
 
-    use super::{Claims, RefreshToken, Tokens, hmac_sha256};
+    use super::{Claims, RefreshToken, Tokens};
     use crate::config::Config;
 
     const SECRET: &str = "test-jwt-secret-long-enough-for-unit-tests";
@@ -224,6 +206,12 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn hmac_hex(key: &[u8], message: &[u8]) -> Option<String> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
+        mac.update(message);
+        Some(hex(&mac.finalize().into_bytes()))
     }
 
     #[test]
@@ -262,12 +250,12 @@ mod tests {
             "bac9d6662855c38186d4d45780f794f487dac90e58e8a9897c1c7f4863e0bfc1"
         );
         assert_eq!(
-            hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+            hmac_hex(&[0x0b; 20], b"Hi There").as_deref(),
+            Some("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
         );
         assert_eq!(
-            hex(&hmac_sha256(&[0xaa; 131], &[0xdd; 50])),
-            "124c7d2385aa1743aaad12204e3464f06305fd1a6d291250fa564dceffab0c8a"
+            hmac_hex(&[0xaa; 131], &[0xdd; 50]).as_deref(),
+            Some("124c7d2385aa1743aaad12204e3464f06305fd1a6d291250fa564dceffab0c8a")
         );
     }
 

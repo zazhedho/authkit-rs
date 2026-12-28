@@ -81,6 +81,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "getrandom 0.4.4",
+ "hmac",
  "ipnet",
  "jsonwebtoken",
  "lettre",

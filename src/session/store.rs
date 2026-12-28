@@ -7,11 +7,10 @@ use std::{
 use redis::{Script, aio::ConnectionManager};
 use uuid::Uuid;
 
-use crate::{auth::token::RefreshToken, config::Config};
+use crate::{auth::token::RefreshToken, config::Config, http::error::Error};
 
 const MAX_USER_AGENT_CHARS: usize = 256;
 const CREATE_ATTEMPTS: usize = 3;
-const INTERNAL_ERROR_PREFIX: &str = "authkit internal session error: ";
 
 const CREATE_SESSION: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
@@ -127,7 +126,7 @@ impl Sessions {
         user: Uuid,
         ver: i64,
         client: &ClientInfo,
-    ) -> Result<(Uuid, RefreshToken), redis::RedisError> {
+    ) -> Result<(Uuid, RefreshToken), Error> {
         let user_agent: String = client
             .user_agent
             .chars()
@@ -155,17 +154,17 @@ impl Sessions {
                 .arg(sid.to_string())
                 .invoke_async(&mut connection)
                 .await?;
-            if status == 1 {
-                return Ok((sid, refresh));
+            match status {
+                1 => return Ok((sid, refresh)),
+                0 => {}
+                _ => return Err(internal_error("unexpected session creation result")),
             }
         }
 
-        Err(internal_redis_error(
-            "could not allocate a unique session id",
-        ))
+        Err(internal_error("could not allocate a unique session id"))
     }
 
-    pub(crate) async fn get(&self, sid: Uuid) -> Result<Option<Session>, redis::RedisError> {
+    pub(crate) async fn get(&self, sid: Uuid) -> Result<Option<Session>, Error> {
         let mut connection = self.redis.clone();
         let values: Vec<Option<Vec<u8>>> = redis::cmd("HMGET")
             .arg(session_key(&self.app_name, sid))
@@ -228,9 +227,9 @@ impl Sessions {
         }))
     }
 
-    pub(crate) async fn rotate(&self, token: &RefreshToken) -> Result<Rotation, redis::RedisError> {
+    pub(crate) async fn rotate(&self, token: &RefreshToken) -> Result<Rotation, Error> {
         let mut secret = [0u8; 32];
-        getrandom::fill(&mut secret).map_err(|_| random_source_error())?;
+        getrandom::fill(&mut secret).map_err(|error| Error::Internal(Box::new(error)))?;
         let rotated = RefreshToken::from_secret(token.sid, secret);
         let mut connection = self.redis.clone();
         let status: i64 = Script::new(ROTATE_SESSION)
@@ -247,23 +246,26 @@ impl Sessions {
             1 => Ok(Rotation::Rotated(rotated)),
             0 => Ok(Rotation::Missing),
             -1 => Ok(Rotation::Replayed),
-            _ => Err(internal_redis_error("unexpected session rotation result")),
+            _ => Err(internal_error("unexpected session rotation result")),
         }
     }
 
-    pub(crate) async fn touch(&self, session: &Session) -> Result<(), redis::RedisError> {
+    pub(crate) async fn touch(&self, session: &Session) -> Result<(), Error> {
         let mut connection = self.redis.clone();
-        let _: i64 = Script::new(TOUCH_SESSION)
+        let status: i64 = Script::new(TOUCH_SESSION)
             .key(session_key(&self.app_name, session.id))
             .arg(session.user_id.to_string())
             .arg(session.ver)
             .arg(now_ms()?)
             .invoke_async(&mut connection)
             .await?;
-        Ok(())
+        match status {
+            0 | 1 => Ok(()),
+            _ => Err(internal_error("unexpected session touch result")),
+        }
     }
 
-    pub(crate) async fn list(&self, user: Uuid) -> Result<Vec<Session>, redis::RedisError> {
+    pub(crate) async fn list(&self, user: Uuid) -> Result<Vec<Session>, Error> {
         let set_key = user_sessions_key(&self.app_name, user);
         let mut connection = self.redis.clone();
         let members: Vec<String> = redis::cmd("SMEMBERS")
@@ -290,7 +292,7 @@ impl Sessions {
         Ok(sessions)
     }
 
-    pub(crate) async fn delete(&self, user: Uuid, sid: Uuid) -> Result<bool, redis::RedisError> {
+    pub(crate) async fn delete(&self, user: Uuid, sid: Uuid) -> Result<bool, Error> {
         let mut connection = self.redis.clone();
         let status: i64 = Script::new(DELETE_SESSION)
             .key(session_key(&self.app_name, sid))
@@ -299,23 +301,26 @@ impl Sessions {
             .arg(sid.to_string())
             .invoke_async(&mut connection)
             .await?;
-        Ok(status == 1)
+        match status {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(internal_error("unexpected session deletion result")),
+        }
     }
 
-    pub(crate) async fn delete_all(
-        &self,
-        user: Uuid,
-        except: Option<Uuid>,
-    ) -> Result<(), redis::RedisError> {
+    pub(crate) async fn delete_all(&self, user: Uuid, except: Option<Uuid>) -> Result<(), Error> {
         let mut connection = self.redis.clone();
-        let _: i64 = Script::new(DELETE_ALL_SESSIONS)
+        let status: i64 = Script::new(DELETE_ALL_SESSIONS)
             .key(user_sessions_key(&self.app_name, user))
             .arg(format!("{}:auth:session:", self.app_name))
             .arg(user.to_string())
             .arg(except.map_or_else(String::new, |sid| sid.to_string()))
             .invoke_async(&mut connection)
             .await?;
-        Ok(())
+        match status {
+            1 => Ok(()),
+            _ => Err(internal_error("unexpected delete-all result")),
+        }
     }
 }
 
@@ -327,44 +332,33 @@ fn user_sessions_key(app_name: &str, user: Uuid) -> String {
     format!("{app_name}:auth:user:{user}:sessions")
 }
 
-fn now_ms() -> Result<i64, redis::RedisError> {
+fn now_ms() -> Result<i64, Error> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| internal_redis_error("system clock is before the Unix epoch"))?
+        .map_err(|error| Error::Internal(Box::new(error)))?
         .as_millis();
-    i64::try_from(millis).map_err(|_| internal_redis_error("system clock value is too large"))
+    i64::try_from(millis).map_err(|error| Error::Internal(Box::new(error)))
 }
 
-fn duration_ms(duration: Duration) -> Result<i64, redis::RedisError> {
-    i64::try_from(duration.as_millis())
-        .map_err(|_| internal_redis_error("session lifetime is too large"))
+fn duration_ms(duration: Duration) -> Result<i64, Error> {
+    i64::try_from(duration.as_millis()).map_err(|error| Error::Internal(Box::new(error)))
 }
 
-fn random_material() -> Result<(Uuid, [u8; 32]), redis::RedisError> {
+fn random_material() -> Result<(Uuid, [u8; 32]), Error> {
     let mut random = [0u8; 48];
-    getrandom::fill(&mut random).map_err(|_| random_source_error())?;
+    getrandom::fill(&mut random).map_err(|error| Error::Internal(Box::new(error)))?;
     let (id_bytes, secret_bytes) = random.split_at(16);
-    let mut id_bytes = <[u8; 16]>::try_from(id_bytes).map_err(|_| random_source_error())?;
-    let secret = <[u8; 32]>::try_from(secret_bytes).map_err(|_| random_source_error())?;
+    let mut id_bytes =
+        <[u8; 16]>::try_from(id_bytes).map_err(|error| Error::Internal(Box::new(error)))?;
+    let secret =
+        <[u8; 32]>::try_from(secret_bytes).map_err(|error| Error::Internal(Box::new(error)))?;
     id_bytes[6] = (id_bytes[6] & 0x0f) | 0x40;
     id_bytes[8] = (id_bytes[8] & 0x3f) | 0x80;
     Ok((Uuid::from_bytes(id_bytes), secret))
 }
 
-fn random_source_error() -> redis::RedisError {
-    internal_redis_error("operating system random source failed")
-}
-
-fn internal_redis_error(message: &'static str) -> redis::RedisError {
-    redis::RedisError::from(std::io::Error::other(format!(
-        "{INTERNAL_ERROR_PREFIX}{message}"
-    )))
-}
-
-pub(crate) fn is_internal_error(error: &redis::RedisError) -> bool {
-    error.kind() == redis::ErrorKind::Io
-        && std::error::Error::source(error)
-            .is_some_and(|source| source.to_string().starts_with(INTERNAL_ERROR_PREFIX))
+fn internal_error(message: &'static str) -> Error {
+    Error::Internal(Box::new(std::io::Error::other(message)))
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -375,13 +369,16 @@ async fn remove_session_member(
     connection: &mut ConnectionManager,
     set_key: &str,
     member: &str,
-) -> Result<(), redis::RedisError> {
-    let _: i64 = redis::cmd("SREM")
+) -> Result<(), Error> {
+    let removed: i64 = redis::cmd("SREM")
         .arg(set_key)
         .arg(member)
         .query_async(connection)
         .await?;
-    Ok(())
+    match removed {
+        0 | 1 => Ok(()),
+        _ => Err(internal_error("unexpected session-set removal result")),
+    }
 }
 
 #[cfg(test)]
@@ -402,7 +399,56 @@ mod tests {
 
     static NEXT_APP: AtomicU64 = AtomicU64::new(1);
 
-    type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
+    #[derive(Debug)]
+    struct TestError(Box<dyn Error + Send + Sync>);
+
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(self.0.as_ref(), formatter)
+        }
+    }
+
+    impl Error for TestError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    impl From<crate::http::error::Error> for TestError {
+        fn from(error: crate::http::error::Error) -> Self {
+            match error {
+                crate::http::error::Error::Internal(error)
+                | crate::http::error::Error::Unavailable(error) => Self(error),
+                _ => Self(Box::new(std::io::Error::other("unexpected session error"))),
+            }
+        }
+    }
+
+    impl From<redis::RedisError> for TestError {
+        fn from(error: redis::RedisError) -> Self {
+            Self(Box::new(error))
+        }
+    }
+
+    impl From<std::io::Error> for TestError {
+        fn from(error: std::io::Error) -> Self {
+            Self(Box::new(error))
+        }
+    }
+
+    impl From<Box<dyn Error + Send + Sync>> for TestError {
+        fn from(error: Box<dyn Error + Send + Sync>) -> Self {
+            Self(error)
+        }
+    }
+
+    impl From<tokio::task::JoinError> for TestError {
+        fn from(error: tokio::task::JoinError) -> Self {
+            Self(Box::new(error))
+        }
+    }
+
+    type TestResult = Result<(), TestError>;
 
     struct Context {
         app_name: String,
@@ -647,7 +693,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_rejects_a_session_with_a_missing_user_id() -> TestResult {
+    async fn get_returns_none_for_missing_or_invalid_session_fields() -> TestResult {
         let context = context().await?;
         let user = Uuid::from_u128(8);
         let (sid, _) = context
@@ -655,13 +701,71 @@ mod tests {
             .create(user, 1, &client_info("test"))
             .await?;
         let mut redis = context.redis.clone();
-        redis::cmd("HDEL")
-            .arg(session_key(&context.app_name, sid))
-            .arg("user_id")
-            .query_async::<i64>(&mut redis)
-            .await?;
+        let key = session_key(&context.app_name, sid);
+        let now = now_ms().to_string();
+        let valid_values = [
+            ("user_id", user.to_string()),
+            ("ver", "1".to_owned()),
+            ("refresh", "a".repeat(64)),
+            ("ip", "127.0.0.1".to_owned()),
+            ("user_agent", "test".to_owned()),
+            ("login_at", now.clone()),
+            ("last_activity", now),
+        ];
 
-        assert!(context.sessions.get(sid).await?.is_none());
+        for (field, valid_value) in &valid_values {
+            redis::cmd("HDEL")
+                .arg(&key)
+                .arg(field)
+                .query_async::<i64>(&mut redis)
+                .await?;
+            assert!(
+                context.sessions.get(sid).await?.is_none(),
+                "missing {field} must be treated as an absent session"
+            );
+            redis::cmd("HSET")
+                .arg(&key)
+                .arg(field)
+                .arg(valid_value)
+                .query_async::<i64>(&mut redis)
+                .await?;
+        }
+
+        let invalid_values = [
+            ("user_id", "not-a-uuid".to_owned()),
+            ("ver", "not-an-integer".to_owned()),
+            ("ver", "-1".to_owned()),
+            ("refresh", "not-a-sha256-digest".to_owned()),
+            ("ip", "not-an-ip-address".to_owned()),
+            ("user_agent", "x".repeat(257)),
+            ("login_at", "not-an-integer".to_owned()),
+            ("login_at", "-1".to_owned()),
+            ("last_activity", "not-an-integer".to_owned()),
+            ("last_activity", "-1".to_owned()),
+        ];
+        for (field, invalid_value) in invalid_values {
+            redis::cmd("HSET")
+                .arg(&key)
+                .arg(field)
+                .arg(invalid_value)
+                .query_async::<i64>(&mut redis)
+                .await?;
+            assert!(
+                context.sessions.get(sid).await?.is_none(),
+                "invalid {field} must be treated as an absent session"
+            );
+            let Some((_, valid_value)) = valid_values.iter().find(|(name, _)| *name == field)
+            else {
+                return Err(std::io::Error::other("test field is missing a valid value").into());
+            };
+            redis::cmd("HSET")
+                .arg(&key)
+                .arg(field)
+                .arg(valid_value)
+                .query_async::<i64>(&mut redis)
+                .await?;
+        }
+
         Ok(())
     }
 
@@ -696,12 +800,24 @@ mod tests {
             .arg(stale)
             .query_async::<i64>(&mut redis)
             .await?;
+        redis::cmd("PEXPIRE")
+            .arg(&key)
+            .arg(120_000)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        let before_ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
         context.sessions.touch(&session).await?;
+        let after_ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
         let updated: i64 = redis::cmd("HGET")
             .arg(&key)
             .arg("last_activity")
             .query_async(&mut redis)
             .await?;
+        assert!(before_ttl > 0 && after_ttl > 0);
+        assert!(
+            after_ttl <= before_ttl,
+            "touch must not extend the session TTL"
+        );
         assert!(updated > stale);
         context.sessions.touch(&session).await?;
         let unchanged: i64 = redis::cmd("HGET")
@@ -713,16 +829,63 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn operating_system_random_failures_are_marked_as_internal() {
-        let error = super::random_source_error();
-        assert!(super::is_internal_error(&error));
+    #[tokio::test]
+    async fn expired_session_cannot_be_restored_by_rotate_touch_or_delete_all() -> TestResult {
+        let context = context().await?;
+        let user = Uuid::from_u128(10);
+        let (sid, refresh) = context
+            .sessions
+            .create(user, 1, &client_info("test"))
+            .await?;
+        let session = context
+            .sessions
+            .get(sid)
+            .await?
+            .ok_or_else(|| std::io::Error::other("created session was not readable"))?;
+        let key = session_key(&context.app_name, sid);
+        let set = user_sessions_key(&context.app_name, user);
+        let mut redis = context.redis.clone();
+        let members: Vec<String> = redis::cmd("SMEMBERS")
+            .arg(&set)
+            .query_async(&mut redis)
+            .await?;
+        assert!(members.contains(&sid.to_string()));
+
+        let expire: i64 = redis::cmd("PEXPIRE")
+            .arg(&key)
+            .arg(25)
+            .query_async(&mut redis)
+            .await?;
+        assert_eq!(expire, 1);
+        std::thread::sleep(Duration::from_millis(60));
+        let exists: i64 = redis::cmd("EXISTS")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        assert_eq!(exists, 0);
+
         assert!(matches!(
-            crate::http::error::Error::from(error),
-            crate::http::error::Error::Internal(_)
+            context.sessions.rotate(&refresh).await?,
+            Rotation::Missing
         ));
-        assert!(!super::is_internal_error(&redis::RedisError::from(
-            std::io::Error::other("Redis connection failed")
-        )));
+        context.sessions.touch(&session).await?;
+        let exists: i64 = redis::cmd("EXISTS")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        assert_eq!(exists, 0);
+
+        context.sessions.delete_all(user, Some(sid)).await?;
+        let exists: i64 = redis::cmd("EXISTS")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        let members: Vec<String> = redis::cmd("SMEMBERS")
+            .arg(&set)
+            .query_async(&mut redis)
+            .await?;
+        assert_eq!(exists, 0);
+        assert!(!members.contains(&sid.to_string()));
+        Ok(())
     }
 }
