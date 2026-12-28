@@ -112,8 +112,8 @@ impl StdError for AccountError {
 #[derive(Clone)]
 pub struct Kit {
     config: Config,
-    pool: Option<PgPool>,
-    redis: Option<ConnectionManager>,
+    pool: PgPool,
+    redis: ConnectionManager,
     authenticator: Arc<Authenticator>,
     mailer: Option<Arc<dyn crate::mail::Mailer>>,
     hasher: Hasher,
@@ -152,8 +152,8 @@ impl Kit {
 
         Ok(Self {
             config,
-            pool: Some(pool),
-            redis: Some(redis),
+            pool,
+            redis,
             authenticator,
             mailer,
             hasher: Hasher::new(4),
@@ -162,30 +162,28 @@ impl Kit {
     }
 
     #[cfg(feature = "testing")]
+    /// Builds a Kit with lazy loopback connections for isolated tests.
+    ///
+    /// Call inside a Tokio runtime.
+    #[expect(
+        clippy::expect_used,
+        reason = "the test URLs and configuration are fixed"
+    )]
     pub fn for_test(scope: Option<Scope>) -> Self {
         let mut config = Config::new("authkit-test", "authkit-test-secret-long-enough-000");
         config.registration = Registration::Closed;
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://authkit@127.0.0.1:1/authkit")
-            .ok();
-        let redis = tokio::runtime::Handle::try_current()
-            .ok()
-            .and_then(|_| redis::Client::open("redis://127.0.0.1:1/0").ok())
-            .and_then(|client| {
-                client
-                    .get_connection_manager_lazy(redis::aio::ConnectionManagerConfig::new())
-                    .ok()
-            });
-
-        Self {
-            authenticator: Arc::new(Authenticator::for_test(&config, scope)),
-            config,
-            pool,
-            redis,
-            mailer: None,
-            hasher: Hasher::new(4),
-            warned_non_noeviction: Arc::new(AtomicBool::new(false)),
-        }
+            .expect("test database URL is valid");
+        let redis = redis::Client::open("redis://127.0.0.1:1/0")
+            .expect("test Redis URL is valid")
+            .get_connection_manager_lazy(redis::aio::ConnectionManagerConfig::new())
+            .expect("test Redis connection manager config is valid");
+        let mut kit = Self::new(config, pool, redis, None).expect("test Kit config is valid");
+        Arc::get_mut(&mut kit.authenticator)
+            .expect("new Kit authenticator is not shared")
+            .set_test_scope(scope);
+        kit
     }
 
     pub fn layer(&self) -> AuthLayer {
@@ -193,12 +191,7 @@ impl Kit {
     }
 
     pub async fn ping(&self) -> Result<(), redis::RedisError> {
-        let Some(redis) = &self.redis else {
-            return Err(redis::RedisError::from(std::io::Error::other(
-                "test Kit has no Redis connection",
-            )));
-        };
-        let mut connection = redis.clone();
+        let mut connection = self.redis.clone();
         redis::cmd("PING")
             .query_async::<String>(&mut connection)
             .await?;
@@ -242,13 +235,8 @@ impl Kit {
                 AccountError::Internal(source)
             })?;
 
-        let Some(pool) = &self.pool else {
-            return Err(AccountError::Internal(Box::new(std::io::Error::other(
-                "test Kit has no database pool",
-            ))));
-        };
         user_store::insert(
-            pool,
+            &self.pool,
             &NewUser {
                 name,
                 email,

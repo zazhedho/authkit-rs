@@ -114,15 +114,13 @@ fn respond<T: Serialize>(
     (status, Json(envelope)).into_response()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "testing"))]
 mod tests {
     use super::*;
-    use crate::http::extract::log_id_middleware;
     use crate::http::testing::{ID, request, send};
     use crate::page::{Page, PageRequest};
     use axum::Router;
     use axum::http::{Method, StatusCode};
-    use axum::middleware::from_fn;
     use axum::routing::get;
     use serde_json::json;
 
@@ -133,7 +131,7 @@ mod tests {
                 "/",
                 get(|| async { success(StatusCode::CREATED, json!({"a": 1})) }),
             )
-            .layer(from_fn(log_id_middleware));
+            .layer(crate::Kit::for_test(None).layer());
         let reply = send(&app, request(Method::GET, "/", Some(ID), "")).await;
         assert_eq!(
             reply.body,
@@ -152,7 +150,7 @@ mod tests {
     async fn empty_success_omits_data() {
         let app = Router::new()
             .route("/", get(|| async { success_empty() }))
-            .layer(from_fn(log_id_middleware));
+            .layer(crate::Kit::for_test(None).layer());
         let reply = send(&app, request(Method::GET, "/", Some(ID), "")).await;
         assert_eq!(
             reply.body,
@@ -184,7 +182,7 @@ mod tests {
                     }
                 }),
             )
-            .layer(from_fn(log_id_middleware));
+            .layer(crate::Kit::for_test(None).layer());
         let reply = send(&app, request(Method::GET, "/", Some(ID), "")).await;
         assert_eq!(
             reply.body,
@@ -223,7 +221,7 @@ mod tests {
                     }
                 }),
             )
-            .layer(from_fn(log_id_middleware));
+            .layer(crate::Kit::for_test(None).layer());
         let reply = send(&app, request(Method::GET, "/", Some(ID), "")).await;
         assert_eq!(
             reply.body,

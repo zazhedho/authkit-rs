@@ -1,13 +1,12 @@
-use std::{collections::BTreeSet, io, sync::Arc};
+use std::collections::BTreeSet;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
-use crate::http::error::Error;
 use crate::http::extract::{request_log_id, with_request_log_id};
-use crate::http::guard::Authenticator;
+use crate::http::guard::from_parts;
 use crate::role::SUPERADMIN;
 #[cfg(feature = "testing")]
 use crate::role::USER;
@@ -56,25 +55,6 @@ impl Scope {
                 .collect(),
         }
     }
-}
-
-pub(crate) async fn from_parts(parts: &mut Parts) -> Result<Scope, Error> {
-    let authenticator = parts
-        .extensions
-        .get::<Arc<Authenticator>>()
-        .cloned()
-        .ok_or_else(|| internal("auth layer is missing"))?;
-    if let Some(scope) = parts.extensions.get::<Scope>() {
-        return Ok(scope.clone());
-    }
-
-    let scope = authenticator.authenticate(&parts.headers).await?;
-    parts.extensions.insert(scope.clone());
-    Ok(scope)
-}
-
-fn internal(message: &'static str) -> Error {
-    Error::Internal(Box::new(io::Error::other(message)))
 }
 
 impl<S> FromRequestParts<S> for Scope

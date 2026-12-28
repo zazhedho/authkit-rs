@@ -1,24 +1,21 @@
 use std::{
-    future::{Future, poll_fn},
+    future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
 use axum::extract::Request;
-use axum::http::{HeaderMap, header::AUTHORIZATION};
+use axum::http::{HeaderMap, header::AUTHORIZATION, request::Parts};
 use axum::response::{IntoResponse, Response};
 use ipnet::IpNet;
 use sqlx::PgPool;
 use tower::{Layer, Service};
 
-use crate::auth::{
-    scope::{Scope, from_parts},
-    token::Tokens,
-};
+use crate::auth::{scope::Scope, token::Tokens};
 use crate::config::Config;
 use crate::http::{
-    error::Error,
+    error::{Error, error_chain},
     extract::{request_log_id, with_request_log_id},
     response::request_id,
 };
@@ -45,8 +42,15 @@ enum Requirement {
 
 pub(crate) struct Authenticator {
     pub(crate) trusted_proxies: Vec<IpNet>,
-    mode: AuthenticatorMode,
+    tokens: Tokens,
+    sessions: Sessions,
+    pool: PgPool,
+    #[cfg(feature = "testing")]
+    test_scope: Option<Scope>,
 }
+
+#[derive(Clone)]
+struct CheckedScope(Scope);
 
 impl AuthLayer {
     pub(crate) fn new(authenticator: Arc<Authenticator>) -> Self {
@@ -54,66 +58,74 @@ impl AuthLayer {
     }
 }
 
-enum AuthenticatorMode {
-    Live {
-        tokens: Tokens,
-        sessions: Sessions,
-        pool: PgPool,
-    },
-    Test(Option<Scope>),
-}
-
 impl Authenticator {
     pub(crate) fn new(config: &Config, tokens: Tokens, sessions: Sessions, pool: PgPool) -> Self {
         Self {
             trusted_proxies: config.trusted_proxies.clone(),
-            mode: AuthenticatorMode::Live {
-                tokens,
-                sessions,
-                pool,
-            },
+            tokens,
+            sessions,
+            pool,
+            #[cfg(feature = "testing")]
+            test_scope: None,
         }
     }
 
     #[cfg(feature = "testing")]
-    pub(crate) fn for_test(config: &Config, scope: Option<Scope>) -> Self {
-        Self {
-            trusted_proxies: config.trusted_proxies.clone(),
-            mode: AuthenticatorMode::Test(scope),
-        }
+    pub(crate) fn set_test_scope(&mut self, scope: Option<Scope>) {
+        self.test_scope = scope;
     }
 
     pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Scope, Error> {
-        if let AuthenticatorMode::Test(scope) = &self.mode {
-            return scope.clone().ok_or(Error::Unauthorized);
+        #[cfg(feature = "testing")]
+        if let Some(scope) = &self.test_scope {
+            return Ok(scope.clone());
         }
 
-        let AuthenticatorMode::Live {
-            tokens,
-            sessions,
-            pool,
-        } = &self.mode
-        else {
-            return Err(Error::Unauthorized);
-        };
         let token = bearer_token(headers).ok_or(Error::Unauthorized)?;
-        let claims = tokens.verify(token).ok_or(Error::Unauthorized)?;
-        let session = sessions.get(claims.sid).await?.ok_or(Error::Unauthorized)?;
+        let claims = self.tokens.verify(token).ok_or(Error::Unauthorized)?;
+        let session = self
+            .sessions
+            .get(claims.sid)
+            .await?
+            .ok_or(Error::Unauthorized)?;
         if session.user_id != claims.sub || session.ver != claims.ver {
             return Err(Error::Unauthorized);
         }
-        let identity = user_store::identity(pool, claims.sub)
+        let identity = user_store::identity(&self.pool, claims.sub)
             .await?
             .ok_or(Error::Unauthorized)?;
         if identity.auth_version != claims.ver {
             return Err(Error::Unauthorized);
         }
 
-        if sessions.touch(&session).await.is_err() {
-            tracing::warn!(log_id = %request_id(), "session activity update failed");
+        if let Err(error) = self.sessions.touch(&session).await {
+            tracing::warn!(
+                log_id = %request_id(),
+                error = %error_chain(&error),
+                "session activity update failed"
+            );
         }
         Ok(Scope::from_identity(identity, session.id))
     }
+}
+
+pub(crate) async fn from_parts(parts: &mut Parts) -> Result<Scope, Error> {
+    let authenticator = parts
+        .extensions
+        .get::<Arc<Authenticator>>()
+        .cloned()
+        .ok_or_else(|| internal("auth layer is missing"))?;
+    if let Some(scope) = parts.extensions.get::<CheckedScope>() {
+        return Ok(scope.0.clone());
+    }
+
+    let scope = authenticator.authenticate(&parts.headers).await?;
+    parts.extensions.insert(CheckedScope(scope.clone()));
+    Ok(scope)
+}
+
+fn internal(message: &'static str) -> Error {
+    Error::Internal(Box::new(std::io::Error::other(message)))
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -158,8 +170,6 @@ impl<S> Layer<S> for Guard {
         GuardService {
             inner,
             requirement: self.requirement,
-            ready: None,
-            ready_ok: false,
         }
     }
 }
@@ -194,22 +204,10 @@ where
     }
 }
 
+#[derive(Clone)]
 pub struct GuardService<S> {
     inner: S,
     requirement: Requirement,
-    ready: Option<S>,
-    ready_ok: bool,
-}
-
-impl<S: Clone> Clone for GuardService<S> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            requirement: self.requirement,
-            ready: None,
-            ready_ok: false,
-        }
-    }
 }
 
 impl<S> Service<Request> for GuardService<S>
@@ -223,26 +221,12 @@ where
     type Future = Pin<Box<dyn Future<Output = Result<Response, S::Error>> + Send + 'static>>;
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.ready.is_none() {
-            self.ready = Some(self.inner.clone());
-        }
-        let result = match self.ready.as_mut() {
-            Some(inner) => inner.poll_ready(context),
-            None => return Poll::Pending,
-        };
-        self.ready_ok = matches!(&result, Poll::Ready(Ok(())));
-        if matches!(&result, Poll::Ready(Err(_))) {
-            self.ready = None;
-        }
-        result
+        self.inner.poll_ready(context)
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
-        let (mut inner, ready) = match self.ready.take() {
-            Some(inner) => (inner, self.ready_ok),
-            None => (self.inner.clone(), false),
-        };
-        self.ready_ok = false;
+        let replacement = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, replacement);
         let requirement = self.requirement;
 
         Box::pin(async move {
@@ -257,9 +241,6 @@ where
                     && !scope.has(resource, action)
                 {
                     return Ok(Error::Forbidden(FORBIDDEN_MESSAGE).into_response());
-                }
-                if !ready {
-                    poll_fn(|context| inner.poll_ready(context)).await?;
                 }
                 inner.call(Request::from_parts(parts, body)).await
             })
@@ -295,10 +276,14 @@ mod tests {
     use redis::aio::ConnectionManagerConfig;
     use serde_json::json;
     use sqlx::PgPool;
-    use tower::{Layer, Service, ServiceExt};
+    use tower::Service;
+    #[cfg(feature = "testing")]
+    use tower::{Layer, ServiceExt};
     use uuid::Uuid;
 
-    use super::{Guard, Requirement, can, signed_in};
+    #[cfg(feature = "testing")]
+    use super::Requirement;
+    use super::{Guard, can, signed_in};
     use crate::{
         Config, Kit, Registration, Scope,
         auth::token::Tokens,
@@ -538,6 +523,49 @@ mod tests {
                 .status,
             StatusCode::UNAUTHORIZED
         );
+
+        let version_mismatch_user =
+            insert_user(&context.pool, USER, "session-version@example.test").await?;
+        sqlx::query("UPDATE users SET auth_version = 1 WHERE id = $1")
+            .bind(version_mismatch_user)
+            .execute(&context.pool)
+            .await?;
+        let (session_id, _) = session_token(&context, version_mismatch_user, 0).await?;
+        let session_version_mismatch = context
+            .tokens
+            .sign(version_mismatch_user, session_id, 1)
+            .map_err(|_| io::Error::other("token signing failed"))?;
+        assert_eq!(
+            send(&app, auth_request(&session_version_mismatch, "Bearer"))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[sqlx::test(migrations = false)]
+    async fn preloaded_public_scope_does_not_authenticate_a_request(pool: PgPool) -> TestResult {
+        let context = context(pool).await?;
+        let app = Router::new()
+            .route(
+                "/signed-in",
+                get(|| async { StatusCode::OK }).route_layer(signed_in()),
+            )
+            .route(
+                "/can",
+                get(|_: Scope| async { StatusCode::OK }).route_layer(can("orders", "view")),
+            )
+            .route("/scope", get(|_: Scope| async { StatusCode::OK }))
+            .layer(context.kit.layer());
+        let scope = Scope::for_test(&[("orders", "view")]);
+
+        for path in ["/signed-in", "/can", "/scope"] {
+            let mut request = request(Method::GET, path, Some(ID), "");
+            request.extensions_mut().insert(scope.clone());
+            assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+        }
         Ok(())
     }
 
@@ -690,6 +718,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "testing")]
     #[tokio::test]
     async fn guard_calls_the_inner_service_instance_that_was_polled_ready() {
         let kit = Kit::for_test(Some(Scope::for_test(&[])));

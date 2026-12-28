@@ -1,15 +1,13 @@
-use std::{convert::Infallible, future::Future};
+use std::future::Future;
 
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::extract::{FromRequest, FromRequestParts};
 use axum::http::header::HeaderName;
-use axum::http::{HeaderMap, StatusCode, request::Parts};
-use axum::middleware::Next;
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
 use uuid::Uuid;
 
 use crate::http::error::Error;
-use crate::http::response::{REQUEST_ID, request_id};
+use crate::http::response::REQUEST_ID;
 
 const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 
@@ -24,25 +22,6 @@ pub(crate) struct Query<T>(pub(crate) T);
 #[derive(FromRequestParts)]
 #[from_request(via(axum::extract::Path), rejection(Error))]
 pub(crate) struct Path<T>(pub(crate) T);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LogId(pub(crate) Uuid);
-
-impl<S> FromRequestParts<S> for LogId
-where
-    S: Send + Sync,
-{
-    type Rejection = Infallible;
-
-    async fn from_request_parts(_: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(request_id()))
-    }
-}
-
-pub(crate) async fn log_id_middleware(request: Request, next: Next) -> Response {
-    let id = request_log_id(request.headers());
-    REQUEST_ID.scope(id, next.run(request)).await
-}
 
 pub(crate) fn request_log_id(headers: &HeaderMap) -> Uuid {
     headers
@@ -85,14 +64,13 @@ impl From<PathRejection> for Error {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "testing"))]
 mod tests {
     use super::*;
     use crate::http::response::REQUEST_ID;
     use crate::http::testing::{ID, request, send};
     use axum::extract::DefaultBodyLimit;
     use axum::http::Method;
-    use axum::middleware::from_fn;
     use axum::routing::get;
     use axum::{Json as AxumJson, Router};
     use serde::Deserialize;
@@ -116,8 +94,8 @@ mod tests {
         "ok"
     }
 
-    async fn id_route(LogId(id): LogId) -> AxumJson<Uuid> {
-        AxumJson(id)
+    async fn id_route() -> AxumJson<Uuid> {
+        AxumJson(crate::http::response::request_id())
     }
 
     fn app() -> Router {
@@ -125,7 +103,7 @@ mod tests {
             .route("/", get(id_route).post(json_route))
             .route("/query", get(query_route))
             .route("/path/{id}", get(path_route))
-            .layer(from_fn(log_id_middleware))
+            .layer(crate::Kit::for_test(None).layer())
     }
 
     #[tokio::test]

@@ -133,3 +133,17 @@ async fn guards_and_scope_fail_closed_without_kit_layer() {
     }
     assert_eq!(called.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn nested_router_applies_group_auth_and_inner_permission_guard() {
+    let kit = Kit::for_test(Some(Scope::for_test(&[("orders", "read")])));
+    let group = Router::new()
+        .route(
+            "/orders",
+            get(|_: Scope| async { StatusCode::OK }).layer(can("orders", "read")),
+        )
+        .route_layer(signed_in());
+    let app = Router::new().nest("/api", group).layer(kit.layer());
+
+    assert_eq!(send(app, "/api/orders").await.status(), StatusCode::OK);
+}

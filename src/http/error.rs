@@ -141,22 +141,27 @@ fn log_cause(error: &BoxError) {
     tracing::error!(log_id = %id, error = chain(&**error), "request failed");
 }
 
-fn chain(error: &(dyn StdError + 'static)) -> String {
+pub(crate) fn error_chain(error: &Error) -> String {
+    match error {
+        Error::Unavailable(source) | Error::Internal(source) => chain(&**source),
+        _ => "error has no source".to_owned(),
+    }
+}
+
+pub(crate) fn chain(error: &(dyn StdError + 'static)) -> String {
     successors(Some(error), |&error| error.source())
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(": ")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "testing"))]
 mod tests {
     use super::*;
     use crate::field::FieldError;
-    use crate::http::extract::log_id_middleware;
     use crate::http::testing::{ID, request, send};
     use axum::Router;
     use axum::http::Method;
-    use axum::middleware::from_fn;
     use axum::routing::get;
     use serde_json::json;
     use std::time::Duration;
@@ -164,7 +169,7 @@ mod tests {
     fn app(handler: fn() -> Error) -> Router {
         Router::new()
             .route("/", get(move || async move { handler() }))
-            .layer(from_fn(log_id_middleware))
+            .layer(crate::Kit::for_test(None).layer())
     }
 
     fn unauthorized() -> Error {
