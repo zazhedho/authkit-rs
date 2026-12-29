@@ -404,6 +404,79 @@ async fn concurrent_registration_consumes_code_once(pool: PgPool) -> TestResult 
 }
 
 #[sqlx::test(migrations = false)]
+async fn parallel_bad_codes_exhaust_registration_attempts(pool: PgPool) -> TestResult {
+    authkit::migrate(&pool).await?;
+    let mut config = common::config();
+    config.registration = Registration::OpenWithOtp;
+    config.limits.register_per_minute = 40;
+    config.password_reset_url = Some("https://example.test/reset".to_owned());
+    let (mailer, mut mail) = common::recording_mailer(false);
+    let kit = Kit::new(config, pool, common::redis().await?, Some(mailer))?;
+    let app = app(&kit);
+    let address = common::address([192, 0, 2, 68]);
+    common::send(
+        &app,
+        Method::POST,
+        "/api/auth/register/otp",
+        None,
+        r#"{"email":"parallel-guesses@example.test"}"#,
+        address,
+    )
+    .await?;
+    let otp = code(&mut mail).await?;
+    let wrong = if otp == "000000" { "000001" } else { "000000" };
+    let barrier = std::sync::Arc::new(Barrier::new(20));
+    let mut tasks = JoinSet::new();
+    for _ in 0..20 {
+        let app = app.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        let body = serde_json::json!({
+            "name": "Parallel Owner",
+            "email": "parallel-guesses@example.test",
+            "password": "Strong@Pass9",
+            "otp": wrong,
+        })
+        .to_string();
+        tasks.spawn(async move {
+            barrier.wait().await;
+            common::send(
+                &app,
+                Method::POST,
+                "/api/auth/register",
+                None,
+                &body,
+                address,
+            )
+            .await
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        let reply = result??;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(has_error(&reply.body, "otp", "invalid_otp"));
+    }
+
+    let correct = common::send(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        &serde_json::json!({
+            "name": "Parallel Owner",
+            "email": "parallel-guesses@example.test",
+            "password": "Strong@Pass9",
+            "otp": otp,
+        })
+        .to_string(),
+        address,
+    )
+    .await?;
+    assert_eq!(correct.status, StatusCode::BAD_REQUEST);
+    assert!(has_error(&correct.body, "otp", "invalid_otp"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
 async fn registration_modes_control_route_presence_and_duplicate_behavior(
     pool: PgPool,
 ) -> TestResult {

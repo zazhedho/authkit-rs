@@ -1,6 +1,6 @@
 mod common;
 
-use std::{error::Error, net::SocketAddr};
+use std::{error::Error, net::SocketAddr, time::Duration};
 
 use authkit::{Kit, role::USER};
 use axum::{
@@ -923,7 +923,8 @@ async fn correct_password_is_refused_during_an_email_pause(pool: PgPool) -> Test
     use sha2::{Digest, Sha256};
 
     authkit::migrate(&pool).await?;
-    let config = common::config();
+    let mut config = common::config();
+    config.limits.email_max_delay = Duration::from_secs(1);
     let app_name = config.app_name.clone();
     let redis = common::redis().await?;
     let kit = Kit::new(config, pool.clone(), redis.clone(), None)?;
@@ -941,28 +942,50 @@ async fn correct_password_is_refused_during_an_email_pause(pool: PgPool) -> Test
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let count_key = format!("{app_name}:auth:attempt:email:{email_hash}:count");
-    let mut connection = redis;
+    let pause_key = format!("{app_name}:auth:attempt:email:{email_hash}:pause");
+    let mut connection = redis.clone();
     let _: String = redis::cmd("SET")
         .arg(&count_key)
-        .arg(10)
+        .arg(5)
         .arg("PX")
         .arg(900_000)
         .query_async(&mut connection)
         .await?;
     let app = Router::new().nest("/api", kit.routes()).layer(kit.layer());
-    assert_eq!(
+    let app_for_wrong = app.clone();
+    let wrong_task = tokio::spawn(async move {
         send(
-            &app,
+            &app_for_wrong,
             Method::POST,
             "/api/auth/login",
             None,
             r#"{"email":"email-pause@example.test","password":"Wrong@Pass9"}"#,
             address([192, 0, 2, 142]),
         )
-        .await?
-        .status,
-        StatusCode::UNAUTHORIZED
-    );
+        .await
+    });
+    let pttl = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pttl: i64 = redis::cmd("PTTL")
+                .arg(&pause_key)
+                .query_async(&mut connection)
+                .await?;
+            if pttl > 0 {
+                return Ok::<_, redis::RedisError>(pttl);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    assert!(pttl <= 1000);
+    let extended: i64 = redis::cmd("PEXPIRE")
+        .arg(&pause_key)
+        .arg(10_000)
+        .query_async(&mut connection)
+        .await?;
+    assert_eq!(extended, 1);
+    let wrong = wrong_task.await??;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         send(
             &app,
@@ -981,8 +1004,13 @@ async fn correct_password_is_refused_during_an_email_pause(pool: PgPool) -> Test
 
 #[sqlx::test(migrations = false)]
 async fn login_pair_and_email_limits_block_expected_attempts(pool: PgPool) -> TestResult {
+    use sha2::{Digest, Sha256};
+
     authkit::migrate(&pool).await?;
-    let kit = Kit::new(common::config(), pool.clone(), common::redis().await?, None)?;
+    let config = common::config();
+    let app_name = config.app_name.clone();
+    let redis = common::redis().await?;
+    let kit = Kit::new(config, pool.clone(), redis.clone(), None)?;
     common::create_user(
         &kit,
         &pool,
@@ -1036,7 +1064,7 @@ async fn login_pair_and_email_limits_block_expected_attempts(pool: PgPool) -> Te
     );
 
     let email = "many-addresses@example.test";
-    for octet in 50..56 {
+    for octet in 50..55 {
         assert_eq!(
             send(
                 &app,
@@ -1051,6 +1079,46 @@ async fn login_pair_and_email_limits_block_expected_attempts(pool: PgPool) -> Te
             StatusCode::UNAUTHORIZED
         );
     }
+    let app_for_trigger = app.clone();
+    let trigger = tokio::spawn(async move {
+        send(
+            &app_for_trigger,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            &json!({"email": "many-addresses@example.test", "password": "Wrong@Pass9"}).to_string(),
+            address([192, 0, 2, 55]),
+        )
+        .await
+    });
+    let email_hash: String = Sha256::digest(email.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let pause_key = format!("{app_name}:auth:attempt:email:{email_hash}:pause");
+    let mut connection = redis;
+    let pttl = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pttl: i64 = redis::cmd("PTTL")
+                .arg(&pause_key)
+                .query_async(&mut connection)
+                .await?;
+            if pttl > 0 {
+                return Ok::<_, redis::RedisError>(pttl);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    assert!(pttl <= 1000);
+    let extended: i64 = redis::cmd("PEXPIRE")
+        .arg(&pause_key)
+        .arg(10_000)
+        .query_async(&mut connection)
+        .await?;
+    assert_eq!(extended, 1);
+    let trigger = trigger.await??;
+    assert_eq!(trigger.status, StatusCode::UNAUTHORIZED);
     let email_blocked = send(
         &app,
         Method::POST,
@@ -1061,7 +1129,12 @@ async fn login_pair_and_email_limits_block_expected_attempts(pool: PgPool) -> Te
     )
     .await?;
     assert_eq!(email_blocked.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(email_blocked.headers["retry-after"], "1");
+    assert!(
+        email_blocked.headers["retry-after"]
+            .to_str()?
+            .parse::<u64>()?
+            >= 1
+    );
     Ok(())
 }
 

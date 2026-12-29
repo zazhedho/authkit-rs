@@ -7,14 +7,18 @@ use std::{
     time::Duration,
 };
 
-use authkit::{Kit, Registration, role::USER};
+use authkit::{Kit, MailError, Mailer, Registration, role::USER};
 use axum::{
     Router,
     http::{Method, StatusCode},
 };
 use serde_json::Value;
 use sqlx::PgPool;
-use tokio::{sync::Barrier, task::JoinSet, time::timeout};
+use tokio::{
+    sync::{Barrier, mpsc},
+    task::JoinSet,
+    time::timeout,
+};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -22,6 +26,45 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 struct EventCapture(Arc<Mutex<Vec<String>>>);
 
 struct EventFields(Vec<String>);
+
+enum FailedMailAttempt {
+    Otp { to: String, code: String },
+    Reset { to: String, link: String },
+}
+
+struct FailingMailer(mpsc::UnboundedSender<FailedMailAttempt>);
+
+fn failing_mailer() -> (
+    Arc<FailingMailer>,
+    mpsc::UnboundedReceiver<FailedMailAttempt>,
+) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    (Arc::new(FailingMailer(sender)), receiver)
+}
+
+#[async_trait::async_trait]
+impl Mailer for FailingMailer {
+    async fn send_otp(&self, to: &str, code: &str, _ttl: Duration) -> Result<(), MailError> {
+        let _ = self.0.send(FailedMailAttempt::Otp {
+            to: to.to_owned(),
+            code: code.to_owned(),
+        });
+        Err(MailError::new("SMTP authentication failed"))
+    }
+
+    async fn send_password_reset(
+        &self,
+        to: &str,
+        link: &str,
+        _ttl: Duration,
+    ) -> Result<(), MailError> {
+        let _ = self.0.send(FailedMailAttempt::Reset {
+            to: to.to_owned(),
+            link: link.to_owned(),
+        });
+        Err(MailError::new("SMTP authentication failed"))
+    }
+}
 
 impl tracing::subscriber::Subscriber for EventCapture {
     fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
@@ -542,7 +585,7 @@ async fn expired_and_deleted_user_reset_tokens_are_invalid(pool: PgPool) -> Test
 }
 
 #[sqlx::test(migrations = false)]
-async fn reset_routes_need_mailer_and_failed_mail_still_returns_success(
+async fn mail_routes_need_mailer_and_failures_log_causes_without_secrets(
     pool: PgPool,
 ) -> TestResult {
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -568,50 +611,93 @@ async fn reset_routes_need_mailer_and_failed_mail_still_returns_success(
         );
     }
 
-    let (mailer, mut mail) = common::recording_mailer(true);
-    let kit = Kit::new(
-        reset_config(),
-        pool.clone(),
-        common::redis().await?,
-        Some(mailer),
-    )?;
+    let (mailer, mut attempts) = failing_mailer();
+    let mut config = reset_config();
+    config.registration = Registration::OpenWithOtp;
+    let kit = Kit::new(config, pool.clone(), common::redis().await?, Some(mailer))?;
     common::create_user(
         &kit,
         &pool,
         "Failure Owner",
-        "mail-failure@example.test",
+        "reset-failure@example.test",
         "Strong@Pass9",
         USER,
     )
     .await?;
     let app = app(&kit);
-    let reply = common::send(
+    let otp_email = "otp-failure@example.test";
+    let otp_reply = common::send(
+        &app,
+        Method::POST,
+        "/api/auth/register/otp",
+        None,
+        &serde_json::json!({"email": otp_email}).to_string(),
+        common::address([192, 0, 2, 66]),
+    )
+    .await?;
+    assert_eq!(otp_reply.status, StatusCode::OK);
+    let otp_log_id = otp_reply.body["log_id"]
+        .as_str()
+        .ok_or("OTP response omitted log id")?
+        .to_owned();
+    let otp_attempt = timeout(Duration::from_secs(5), attempts.recv())
+        .await?
+        .ok_or("failing mailer closed")?;
+    let otp = match otp_attempt {
+        FailedMailAttempt::Otp { to, code } => {
+            assert_eq!(to, otp_email);
+            code
+        }
+        FailedMailAttempt::Reset { .. } => return Err("expected OTP mail attempt".into()),
+    };
+
+    let reset_email = "reset-failure@example.test";
+    let reset_reply = common::send(
         &app,
         Method::POST,
         "/api/auth/password/forgot",
         None,
-        r#"{"email":"mail-failure@example.test"}"#,
-        common::address([192, 0, 2, 66]),
+        &serde_json::json!({"email": reset_email}).to_string(),
+        common::address([192, 0, 2, 67]),
     )
     .await?;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert!(!reply.body.to_string().contains("token="));
+    assert_eq!(reset_reply.status, StatusCode::OK);
+    let reset_log_id = reset_reply.body["log_id"]
+        .as_str()
+        .ok_or("password reset response omitted log id")?
+        .to_owned();
+    let reset_attempt = timeout(Duration::from_secs(5), attempts.recv())
+        .await?
+        .ok_or("failing mailer closed")?;
+    let link = match reset_attempt {
+        FailedMailAttempt::Reset { to, link } => {
+            assert_eq!(to, reset_email);
+            link
+        }
+        FailedMailAttempt::Otp { .. } => return Err("expected reset mail attempt".into()),
+    };
+
     kit.close().await;
-    assert!(matches!(
-        mail.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
     let events = events.lock().map_err(|_| "log capture lock was poisoned")?;
-    let failed = events
+    let otp_failure = events
         .iter()
-        .find(|event| event.contains("password reset email job failed"))
-        .ok_or("failed mail did not log a job failure")?;
-    assert!(failed.contains("log_id="));
-    assert!(failed.contains("user_id="));
-    assert!(
-        !events
+        .find(|event| {
+            event.contains("registration email job failed") && event.contains(&otp_log_id)
+        })
+        .ok_or("failed OTP mail did not log with the request id")?;
+    let reset_failure = events
+        .iter()
+        .find(|event| {
+            event.contains("password reset email job failed") && event.contains(&reset_log_id)
+        })
+        .ok_or("failed reset mail did not log with the request id")?;
+    for event in [otp_failure, reset_failure] {
+        assert!(event.contains("mail operation failed: SMTP authentication failed"));
+    }
+    assert!(events.iter().all(|event| {
+        [otp_email, reset_email, otp.as_str(), link.as_str()]
             .iter()
-            .any(|event| event.contains("mail-failure@example.test") || event.contains("token="))
-    );
+            .all(|secret| !event.contains(secret))
+    }));
     Ok(())
 }

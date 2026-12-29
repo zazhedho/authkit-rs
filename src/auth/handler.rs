@@ -2,7 +2,7 @@ use std::{net::IpAddr, sync::Arc};
 
 use axum::{
     Extension, Router,
-    extract::{FromRequestParts, Request},
+    extract::{FromRequestParts, Request, State},
     http::{HeaderMap, StatusCode, header::USER_AGENT},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -28,6 +28,12 @@ use crate::{
 };
 
 use super::TokenReply;
+
+#[derive(Clone, Copy)]
+pub(crate) enum LimitGroup {
+    Auth,
+    Register,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,16 +86,16 @@ pub(crate) fn routes(auth: &Authenticator) -> Router {
     let public = Router::new()
         .route(
             "/auth/login",
-            post(login).route_layer(middleware::from_fn(auth_limit)),
+            post(login).route_layer(middleware::from_fn_with_state(LimitGroup::Auth, auth_limit)),
         )
         .route(
             "/auth/refresh",
-            post(refresh).route_layer(middleware::from_fn(auth_limit)),
+            post(refresh).route_layer(middleware::from_fn_with_state(LimitGroup::Auth, auth_limit)),
         );
     let password = Router::new()
         .route("/auth/password", put(change_password))
         .route_layer(signed_in())
-        .route_layer(middleware::from_fn(auth_limit));
+        .route_layer(middleware::from_fn_with_state(LimitGroup::Auth, auth_limit));
     let protected = Router::new()
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me).put(update_me))
@@ -292,9 +298,11 @@ async fn change_password(
     Ok(success(StatusCode::OK, token))
 }
 
-pub(crate) async fn auth_limit(request: Request, next: Next) -> Response {
-    let is_register = request.uri().path().ends_with("/auth/register")
-        || request.uri().path().ends_with("/auth/register/otp");
+pub(crate) async fn auth_limit(
+    State(group): State<LimitGroup>,
+    request: Request,
+    next: Next,
+) -> Response {
     let (mut parts, body) = request.into_parts();
     let ClientIp(ip) = match ClientIp::from_request_parts(&mut parts, &()).await {
         Ok(client) => client,
@@ -304,10 +312,9 @@ pub(crate) async fn auth_limit(request: Request, next: Next) -> Response {
         return Error::Internal(Box::new(std::io::Error::other("auth layer is missing")))
             .into_response();
     };
-    let (group, limit) = if is_register {
-        ("register", auth.register_per_minute)
-    } else {
-        ("auth", auth.auth_per_minute)
+    let (group, limit) = match group {
+        LimitGroup::Auth => ("auth", auth.auth_per_minute),
+        LimitGroup::Register => ("register", auth.register_per_minute),
     };
     if let Err(error) = auth.limiter.per_minute(group, ip, limit).await {
         return error.into_response();

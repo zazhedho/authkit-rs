@@ -12,4 +12,4 @@ pub(crate) struct TokenReply {
     pub(crate) expires_in: u64,
 }
 
-pub(crate) use handler::{auth_limit, routes, start_session};
+pub(crate) use handler::{LimitGroup, auth_limit, routes, start_session};

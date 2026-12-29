@@ -7,9 +7,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
+    auth::LimitGroup,
     field::{FieldError, normalize_email},
     http::{
-        error::Error,
+        error::{Error, error_chain},
         extract::Json,
         guard::Authenticator,
         response::{request_id, success_empty},
@@ -40,11 +41,11 @@ pub(crate) fn routes(with_mailer: bool) -> Router {
     Router::new()
         .route(
             "/auth/password/forgot",
-            post(forgot).route_layer(middleware::from_fn(auth_limit)),
+            post(forgot).route_layer(middleware::from_fn_with_state(LimitGroup::Auth, auth_limit)),
         )
         .route(
             "/auth/password/reset",
-            post(reset).route_layer(middleware::from_fn(auth_limit)),
+            post(reset).route_layer(middleware::from_fn_with_state(LimitGroup::Auth, auth_limit)),
         )
 }
 
@@ -69,17 +70,23 @@ async fn forgot(
         let credentials = match user_store::credentials(&pool, &email).await {
             Ok(Some(credentials)) => credentials,
             Ok(None) => return,
-            Err(_) => {
-                tracing::warn!(log_id = %log_id, "password reset email job failed");
+            Err(error) => {
+                let error = Error::from(error);
+                tracing::warn!(
+                    log_id = %log_id,
+                    error = %error_chain(&error),
+                    "password reset email job failed"
+                );
                 return;
             }
         };
         let token = match random_token() {
             Ok(token) => token,
-            Err(_) => {
+            Err(error) => {
                 tracing::warn!(
                     log_id = %log_id,
                     user_id = %credentials.user_id,
+                    error = %error_chain(&error),
                     "password reset email job failed"
                 );
                 return;
@@ -94,24 +101,22 @@ async fn forgot(
         {
             Ok(true) => {}
             Ok(false) => return,
-            Err(_) => {
+            Err(error) => {
                 tracing::warn!(
                     log_id = %log_id,
                     user_id = %credentials.user_id,
+                    error = %error_chain(&error),
                     "password reset email job failed"
                 );
                 return;
             }
         }
         let link = reset_link(&url, &token);
-        if mailer
-            .send_password_reset(&email, &link, ttl)
-            .await
-            .is_err()
-        {
+        if let Err(error) = mailer.send_password_reset(&email, &link, ttl).await {
             tracing::warn!(
                 log_id = %log_id,
                 user_id = %credentials.user_id,
+                reason = %error,
                 "password reset email job failed"
             );
         }

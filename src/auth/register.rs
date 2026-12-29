@@ -4,10 +4,11 @@ use axum::{Extension, Router, http::StatusCode, middleware, routing::post};
 use serde::Deserialize;
 
 use crate::{
+    auth::LimitGroup,
     config::Registration,
     field::{FieldError, normalize_email, normalize_name},
     http::{
-        error::Error,
+        error::{Error, error_chain},
         extract::Json,
         guard::Authenticator,
         response::{request_id, success, success_empty},
@@ -38,14 +39,20 @@ struct RegisterInput {
 pub(crate) fn routes(registration: Registration) -> Router {
     let register = Router::new().route(
         "/auth/register",
-        post(register_user).route_layer(middleware::from_fn(auth_limit)),
+        post(register_user).route_layer(middleware::from_fn_with_state(
+            LimitGroup::Register,
+            auth_limit,
+        )),
     );
     match registration {
         Registration::Closed => Router::new(),
         Registration::Open => register,
         Registration::OpenWithOtp => register.route(
             "/auth/register/otp",
-            post(send_otp).route_layer(middleware::from_fn(auth_limit)),
+            post(send_otp).route_layer(middleware::from_fn_with_state(
+                LimitGroup::Register,
+                auth_limit,
+            )),
         ),
     }
 }
@@ -65,8 +72,13 @@ async fn send_otp(
     if !auth.jobs.spawn(async move {
         let existing = match user_store::credentials(&pool, &email).await {
             Ok(existing) => existing,
-            Err(_) => {
-                tracing::warn!(log_id = %log_id, "registration email job failed");
+            Err(error) => {
+                let error = Error::from(error);
+                tracing::warn!(
+                    log_id = %log_id,
+                    error = %error_chain(&error),
+                    "registration email job failed"
+                );
                 return;
             }
         };
@@ -75,15 +87,23 @@ async fn send_otp(
         }
         let code = match crate::otp::Otp::generate_code() {
             Ok(code) => code,
-            Err(_) => {
-                tracing::warn!(log_id = %log_id, "registration email job failed");
+            Err(error) => {
+                tracing::warn!(
+                    log_id = %log_id,
+                    error = %error_chain(&error),
+                    "registration email job failed"
+                );
                 return;
             }
         };
         let code_hash = match otp.hash(&email, &code) {
             Ok(hash) => hash,
-            Err(_) => {
-                tracing::warn!(log_id = %log_id, "registration email job failed");
+            Err(error) => {
+                tracing::warn!(
+                    log_id = %log_id,
+                    error = %error_chain(&error),
+                    "registration email job failed"
+                );
                 return;
             }
         };
@@ -94,15 +114,23 @@ async fn send_otp(
         {
             Ok(true) => {}
             Ok(false) => return,
-            Err(_) => {
-                tracing::warn!(log_id = %log_id, "registration email job failed");
+            Err(error) => {
+                tracing::warn!(
+                    log_id = %log_id,
+                    error = %error_chain(&error),
+                    "registration email job failed"
+                );
                 return;
             }
         }
         if let Some(mailer) = mailer
-            && mailer.send_otp(&email, &code, ttl).await.is_err()
+            && let Err(error) = mailer.send_otp(&email, &code, ttl).await
         {
-            tracing::warn!(log_id = %log_id, "registration email job failed");
+            tracing::warn!(
+                log_id = %log_id,
+                reason = %error,
+                "registration email job failed"
+            );
         }
     }) {
         tracing::warn!(log_id = %log_id, "registration email job was not queued");
