@@ -29,6 +29,10 @@ pub(crate) fn covers(actor: &Identity, role_id: Uuid, role_permissions: &BTreeSe
     }
 }
 
+pub(crate) fn visible(actor_role_id: Uuid, target_role_id: Uuid) -> bool {
+    target_role_id != SUPERADMIN || actor_role_id == SUPERADMIN
+}
+
 pub(crate) async fn begin(
     pool: &PgPool,
     actor: &Scope,

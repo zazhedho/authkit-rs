@@ -8,7 +8,6 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{
@@ -18,6 +17,7 @@ use crate::{
         error::{Error, error_chain},
         extract::{Json, Path},
         guard::{Authenticator, can},
+        handler::{forbidden, format_timestamp, internal, require},
         response::{paginated, request_id, success, success_empty},
     },
     page::{Page, PageRequest},
@@ -25,8 +25,6 @@ use crate::{
     role::{SUPERADMIN, rule},
     user::{Identity, NewUser, store},
 };
-
-const FORBIDDEN_MESSAGE: &str = "The account lacks this permission";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,15 +71,15 @@ pub(crate) fn routes() -> Router {
         .route(
             "/users",
             get(list)
-                .layer(can("users", "list"))
-                .merge(post(create).layer(can("users", "create"))),
+                .route_layer(can("users", "list"))
+                .merge(post(create).route_layer(can("users", "create"))),
         )
         .route(
             "/users/{id}",
             get(get_user)
-                .layer(can("users", "view"))
-                .merge(put(update).layer(can("users", "update")))
-                .merge(delete(delete_user).layer(can("users", "delete"))),
+                .route_layer(can("users", "view"))
+                .merge(put(update).route_layer(can("users", "update")))
+                .merge(delete(delete_user).route_layer(can("users", "delete"))),
         )
 }
 
@@ -97,7 +95,7 @@ async fn create(
     let password_hash = auth.hasher.hash(input.password).await?;
 
     let (mut transaction, actor) = rule::begin(&auth.pool, &scope).await?;
-    require_identity(&actor, "create")?;
+    require(&actor, "users", "create")?;
     let role = store::role(&mut *transaction, input.role_id)
         .await?
         .filter(|role| role.id != SUPERADMIN || actor.role_id == SUPERADMIN)
@@ -190,7 +188,7 @@ async fn update(
 ) -> Result<Response, Error> {
     let name = normalize_name(&input.name).map_err(|error| Error::Invalid(vec![error]))?;
     let (mut transaction, actor) = rule::begin(&auth.pool, &scope).await?;
-    require_identity(&actor, "update")?;
+    require(&actor, "users", "update")?;
     let user = store::get(&mut *transaction, user_id)
         .await?
         .ok_or(Error::NotFound("The user does not exist"))?;
@@ -223,7 +221,7 @@ async fn delete_user(
     Path(user_id): Path<Uuid>,
 ) -> Result<Response, Error> {
     let (mut transaction, actor) = rule::begin(&auth.pool, &scope).await?;
-    require_identity(&actor, "delete")?;
+    require(&actor, "users", "delete")?;
     let user = store::get(&mut *transaction, user_id)
         .await?
         .ok_or(Error::NotFound("The user does not exist"))?;
@@ -248,16 +246,8 @@ async fn delete_user(
     Ok(success_empty())
 }
 
-fn require_identity(actor: &Identity, action: &str) -> Result<(), Error> {
-    if actor.has("users", action) {
-        Ok(())
-    } else {
-        Err(forbidden())
-    }
-}
-
 fn ensure_visible(actor_role_id: Uuid, user: &store::User) -> Result<(), Error> {
-    if user.role.id == SUPERADMIN && actor_role_id != SUPERADMIN {
+    if !rule::visible(actor_role_id, user.role.id) {
         return Err(Error::NotFound("The user does not exist"));
     }
     Ok(())
@@ -287,23 +277,9 @@ fn reply(user: store::User) -> Result<UserReply, Error> {
     })
 }
 
-fn format_timestamp(timestamp: OffsetDateTime) -> Result<String, Error> {
-    timestamp
-        .format(&Rfc3339)
-        .map_err(|_| internal("user timestamp formatting failed"))
-}
-
 fn invalid_role() -> Error {
     Error::Invalid(vec![FieldError::invalid_format(
         "role_id",
         "must refer to an available role",
     )])
-}
-
-fn forbidden() -> Error {
-    Error::Forbidden(FORBIDDEN_MESSAGE)
-}
-
-fn internal(message: &'static str) -> Error {
-    Error::Internal(Box::new(std::io::Error::other(message)))
 }

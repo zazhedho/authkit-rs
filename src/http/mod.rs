@@ -2,6 +2,7 @@ pub(crate) mod client_ip;
 pub(crate) mod error;
 pub(crate) mod extract;
 pub(crate) mod guard;
+pub(crate) mod handler;
 pub(crate) mod response;
 
 #[cfg(test)]

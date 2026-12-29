@@ -68,16 +68,24 @@ pub(crate) fn normalize_email(raw: &str) -> Result<String, FieldError> {
 }
 
 pub(crate) fn normalize_name(raw: &str) -> Result<String, FieldError> {
+    normalize_label("name", raw)
+}
+
+pub(crate) fn normalize_display_name(raw: &str) -> Result<String, FieldError> {
+    normalize_label("display_name", raw)
+}
+
+fn normalize_label(field: &'static str, raw: &str) -> Result<String, FieldError> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err(FieldError::required("name"));
+        return Err(FieldError::required(field));
     }
     if name.chars().count() > 100 {
-        return Err(FieldError::too_long("name", 100));
+        return Err(FieldError::too_long(field, 100));
     }
     if name.chars().any(char::is_control) {
         return Err(FieldError::invalid_format(
-            "name",
+            field,
             "must not contain control characters",
         ));
     }
@@ -105,6 +113,14 @@ mod name_tests {
                 Err("name")
             );
         }
+    }
+
+    #[test]
+    fn display_name_uses_its_own_field_name() {
+        assert_eq!(
+            super::normalize_display_name("  ").map_err(|error| error.field),
+            Err("display_name")
+        );
     }
 }
 

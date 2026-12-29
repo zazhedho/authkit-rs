@@ -115,7 +115,6 @@ impl StdError for AccountError {
 
 #[derive(Clone)]
 pub struct Kit {
-    config: Config,
     pool: PgPool,
     redis: ConnectionManager,
     authenticator: Arc<Authenticator>,
@@ -162,7 +161,6 @@ impl Kit {
         ));
 
         Ok(Self {
-            config,
             pool,
             redis,
             authenticator,
@@ -207,6 +205,7 @@ impl Kit {
         crate::auth::routes(&self.authenticator)
             .merge(crate::session::handler::routes())
             .merge(crate::user::routes())
+            .merge(crate::role::routes())
     }
 
     /// Sets an account password and ends all of its sessions.

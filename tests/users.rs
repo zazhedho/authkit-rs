@@ -2,125 +2,22 @@ mod common;
 
 use std::{error::Error, time::Duration};
 
-use authkit::{
-    Kit,
-    role::{ADMIN, SUPERADMIN, USER},
-};
+use authkit::role::{ADMIN, SUPERADMIN, USER};
 use axum::{
     Router,
     http::{Method, StatusCode},
 };
-use serde_json::Value;
 use sqlx::PgPool;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
+use common::{
+    AUTHORIZATION_LOCK_ID, TestResult, account, authorization_lock_waiters, call, context,
+    has_error, login, wait_for_authorization_lock_waiters,
+};
 
 const USERS: &str = "/api/users";
-const AUTHORIZATION_LOCK_ID: i64 = 0x617574686b6974;
-
-async fn context(pool: PgPool) -> Result<(Kit, Router), Box<dyn Error + Send + Sync>> {
-    authkit::migrate(&pool).await?;
-    let kit = Kit::new(common::config(), pool, common::redis().await?, None)?;
-    let app = Router::new().nest("/api", kit.routes()).layer(kit.layer());
-    Ok((kit, app))
-}
-
-async fn account(
-    kit: &Kit,
-    pool: &PgPool,
-    name: &str,
-    email: &str,
-    role_id: Uuid,
-) -> Result<Uuid, Box<dyn Error + Send + Sync>> {
-    let id = kit.create_superadmin(name, email, "Strong@Pass9").await?;
-    sqlx::query("UPDATE users SET role_id = $2 WHERE id = $1")
-        .bind(id)
-        .bind(role_id)
-        .execute(pool)
-        .await?;
-    Ok(id)
-}
-
-async fn login(app: &Router, email: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
-    let reply = common::send(
-        app,
-        Method::POST,
-        "/api/auth/login",
-        None,
-        &serde_json::json!({"email": email, "password": "Strong@Pass9"}).to_string(),
-        common::address([192, 0, 2, 71]),
-    )
-    .await?;
-    if reply.status != StatusCode::OK {
-        return Err(format!("login returned {}", reply.status).into());
-    }
-    reply.body["data"]["access_token"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "login omitted access token".into())
-}
-
-async fn call(
-    app: &Router,
-    method: Method,
-    path: &str,
-    token: Option<&str>,
-    body: &str,
-) -> Result<common::Reply, Box<dyn Error + Send + Sync>> {
-    common::send(
-        app,
-        method,
-        path,
-        token,
-        body,
-        common::address([192, 0, 2, 72]),
-    )
-    .await
-}
-
-fn has_error(body: &Value, field: &str, code: &str) -> bool {
-    body["error"].as_array().is_some_and(|errors| {
-        errors
-            .iter()
-            .any(|error| error["field"] == field && error["code"] == code)
-    })
-}
-
-async fn authorization_lock_waiters(pool: &PgPool) -> Result<i64, Box<dyn Error + Send + Sync>> {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM pg_locks
-         WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
-           AND locktype = 'advisory' AND NOT granted AND objsubid = 1
-           AND classid = (($1::bigint >> 32)::oid)
-           AND objid = ($1::bigint & 4294967295)::oid",
-    )
-    .bind(AUTHORIZATION_LOCK_ID)
-    .fetch_one(pool)
-    .await
-    .map_err(Into::into)
-}
-
-async fn wait_for_authorization_lock_waiters(
-    pool: &PgPool,
-    expected: i64,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if authorization_lock_waiters(pool).await? >= expected {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "fewer than {expected} user requests waited for the authorization lock"
-            )
-            .into());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
 
 async fn call_without_authorization_lock_wait(
     pool: &PgPool,
@@ -416,20 +313,13 @@ async fn stronger_roles_are_visible_but_not_manageable_and_superadmins_are_hidde
     .await?;
     let token = login(&app, "policy-admin@example.test").await?;
     let strong_role = Uuid::from_u128(20);
-    let permission_id = Uuid::from_u128(21);
     sqlx::query("INSERT INTO roles (id, name, display_name) VALUES ($1, 'orders_manager', 'Orders Manager')")
         .bind(strong_role)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO permissions (id, resource, action) VALUES ($1, 'orders', 'view')")
-        .bind(permission_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
-        .bind(strong_role)
-        .bind(permission_id)
-        .execute(&pool)
-        .await?;
+    let inserted_permission =
+        common::insert_permission(&pool, "orders", "view", "View orders").await?;
+    common::grant_permission(&pool, strong_role, inserted_permission).await?;
     let stronger = account(
         &kit,
         &pool,
