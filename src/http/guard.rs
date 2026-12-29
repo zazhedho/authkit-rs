@@ -3,6 +3,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::extract::Request;
@@ -19,8 +20,8 @@ use crate::http::{
     extract::{request_log_id, with_request_log_id},
     response::request_id,
 };
-use crate::session::store::Sessions;
 use crate::user::store as user_store;
+use crate::{limit::Limiter, password::hasher::Hasher, session::store::Sessions};
 
 const FORBIDDEN_MESSAGE: &str = "The account lacks this permission";
 
@@ -42,9 +43,13 @@ enum Requirement {
 
 pub(crate) struct Authenticator {
     pub(crate) trusted_proxies: Vec<IpNet>,
-    tokens: Tokens,
-    sessions: Sessions,
-    pool: PgPool,
+    pub(crate) tokens: Tokens,
+    pub(crate) sessions: Sessions,
+    pub(crate) pool: PgPool,
+    pub(crate) hasher: Hasher,
+    pub(crate) limiter: Limiter,
+    pub(crate) access_ttl: Duration,
+    pub(crate) auth_per_minute: u32,
     #[cfg(feature = "testing")]
     test_mode: Option<TestMode>,
 }
@@ -65,12 +70,23 @@ impl AuthLayer {
 }
 
 impl Authenticator {
-    pub(crate) fn new(config: &Config, tokens: Tokens, sessions: Sessions, pool: PgPool) -> Self {
+    pub(crate) fn new(
+        config: &Config,
+        tokens: Tokens,
+        sessions: Sessions,
+        pool: PgPool,
+        hasher: Hasher,
+        limiter: Limiter,
+    ) -> Self {
         Self {
             trusted_proxies: config.trusted_proxies.clone(),
             tokens,
             sessions,
             pool,
+            hasher,
+            limiter,
+            access_ttl: config.access_ttl,
+            auth_per_minute: config.limits.auth_per_minute,
             #[cfg(feature = "testing")]
             test_mode: None,
         }

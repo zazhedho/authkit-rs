@@ -39,6 +39,17 @@ redis.call('PEXPIRE', KEYS[1], math.min(left, tonumber(ARGV[4])))
 return 1
 "#;
 
+const CHECK_REFRESH: &str = r#"
+local s = redis.call('HMGET', KEYS[1], 'refresh', 'user_id')
+if not s[1] then return '0|' end
+local owner = s[2] or ''
+if s[1] ~= ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  return '-1|' .. owner
+end
+return '1|' .. owner
+"#;
+
 const TOUCH_SESSION: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
 local s = redis.call('HMGET', KEYS[1], 'user_id', 'ver', 'last_activity')
@@ -100,6 +111,12 @@ pub(crate) struct Session {
 pub(crate) enum Rotation {
     Rotated(RefreshToken),
     Replayed,
+    Missing,
+}
+
+pub(crate) enum RefreshCheck {
+    Valid,
+    Replayed(Option<Uuid>),
     Missing,
 }
 
@@ -247,6 +264,24 @@ impl Sessions {
             0 => Ok(Rotation::Missing),
             -1 => Ok(Rotation::Replayed),
             _ => Err(internal_error("unexpected session rotation result")),
+        }
+    }
+
+    pub(crate) async fn check_refresh(&self, token: &RefreshToken) -> Result<RefreshCheck, Error> {
+        let mut connection = self.redis.clone();
+        let status: String = Script::new(CHECK_REFRESH)
+            .key(session_key(&self.app_name, token.sid))
+            .arg(token.hash())
+            .invoke_async(&mut connection)
+            .await?;
+        let Some((status, owner)) = status.split_once('|') else {
+            return Err(internal_error("unexpected refresh check result"));
+        };
+        match status {
+            "1" => Ok(RefreshCheck::Valid),
+            "0" => Ok(RefreshCheck::Missing),
+            "-1" => Ok(RefreshCheck::Replayed(Uuid::parse_str(owner).ok())),
+            _ => Err(internal_error("unexpected refresh check result")),
         }
     }
 

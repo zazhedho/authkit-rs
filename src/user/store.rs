@@ -41,7 +41,7 @@ pub(crate) async fn credentials(
     email: &str,
 ) -> Result<Option<Credentials>, sqlx::Error> {
     sqlx::query!(
-        "SELECT id AS user_id, password_hash, auth_version
+        "SELECT id AS user_id, name, password_hash, auth_version
          FROM users
          WHERE email = $1 AND deleted_at IS NULL",
         email,
@@ -51,10 +51,27 @@ pub(crate) async fn credentials(
     .map(|row| {
         row.map(|row| Credentials {
             user_id: row.user_id,
+            name: row.name,
             password_hash: row.password_hash,
             auth_version: row.auth_version,
         })
     })
+}
+
+pub(crate) async fn update_name(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    name: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query!(
+        "UPDATE users SET name = $2, updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL",
+        id,
+        name,
+    )
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 pub(crate) async fn insert(db: impl PgExecutor<'_>, user: &NewUser) -> Result<Uuid, Error> {

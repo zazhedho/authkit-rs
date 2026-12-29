@@ -19,8 +19,9 @@ pub struct Scope {
     pub name: String,
     pub email: String,
     pub role: String,
+    pub(crate) auth_version: i64,
     role_id: Uuid,
-    permissions: BTreeSet<String>,
+    pub(crate) permissions: BTreeSet<String>,
 }
 
 impl Scope {
@@ -35,6 +36,7 @@ impl Scope {
             name: identity.name,
             email: identity.email,
             role: identity.role,
+            auth_version: identity.auth_version,
             role_id: identity.role_id,
             permissions: identity.permissions,
         }
@@ -48,6 +50,7 @@ impl Scope {
             name: "Test User".to_owned(),
             email: "test@example.test".to_owned(),
             role: "user".to_owned(),
+            auth_version: 0,
             role_id: USER,
             permissions: permissions
                 .iter()

@@ -15,6 +15,7 @@ pub(crate) enum Error {
     Invalid(Vec<FieldError>),
     InvalidBody(&'static str),
     Unauthorized,
+    InvalidCredentials,
     Forbidden(&'static str),
     NotFound(&'static str),
     Conflict(FieldError),
@@ -45,6 +46,18 @@ impl IntoResponse for Error {
                     "Authentication required",
                     "unauthorized",
                     "Authentication required",
+                );
+                response
+                    .headers_mut()
+                    .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                response
+            }
+            Self::InvalidCredentials => {
+                let mut response = plain(
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid email or password",
+                    "invalid_credentials",
+                    "Invalid email or password",
                 );
                 response
                     .headers_mut()
@@ -86,7 +99,8 @@ impl IntoResponse for Error {
                 );
                 let seconds = retry_after
                     .as_secs()
-                    .saturating_add(u64::from(retry_after.subsec_nanos() > 0));
+                    .saturating_add(u64::from(retry_after.subsec_nanos() > 0))
+                    .max(1);
                 if let Ok(value) = HeaderValue::try_from(seconds.to_string()) {
                     response.headers_mut().insert(RETRY_AFTER, value);
                 }
@@ -176,6 +190,10 @@ mod tests {
         Error::Unauthorized
     }
 
+    fn invalid_credentials() -> Error {
+        Error::InvalidCredentials
+    }
+
     fn forbidden() -> Error {
         Error::Forbidden("The account lacks this permission")
     }
@@ -187,6 +205,12 @@ mod tests {
     fn rate_limited() -> Error {
         Error::TooManyRequests {
             retry_after: Duration::from_millis(1200),
+        }
+    }
+
+    fn rate_limited_now() -> Error {
+        Error::TooManyRequests {
+            retry_after: Duration::ZERO,
         }
     }
 
@@ -215,6 +239,30 @@ mod tests {
                 "status": false,
                 "message": "Authentication required",
                 "error": [{"code": "unauthorized", "message": "Authentication required"}]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_credentials_use_the_same_bearer_challenge_envelope() {
+        let reply = send(
+            &app(invalid_credentials),
+            request(Method::GET, "/", Some(ID), ""),
+        )
+        .await;
+        assert_eq!(reply.status.as_u16(), 401);
+        assert_eq!(reply.headers["www-authenticate"], "Bearer");
+        assert_eq!(
+            reply.body,
+            json!({
+                "log_id": ID,
+                "code": 401,
+                "status": false,
+                "message": "Invalid email or password",
+                "error": [{
+                    "code": "invalid_credentials",
+                    "message": "Invalid email or password"
+                }]
             })
         );
     }
@@ -263,6 +311,16 @@ mod tests {
                 "error": [{"code": "too_many_requests", "message": "Too many requests"}]
             })
         );
+    }
+
+    #[tokio::test]
+    async fn retry_after_never_returns_zero() {
+        let reply = send(
+            &app(rate_limited_now),
+            request(Method::GET, "/", Some(ID), ""),
+        )
+        .await;
+        assert_eq!(reply.headers["retry-after"], "1");
     }
 
     #[tokio::test]

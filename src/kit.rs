@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use axum::http::Uri;
+use axum::{Router, http::Uri};
 use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 #[cfg(feature = "testing")]
@@ -20,8 +20,12 @@ use crate::{
     auth::token::Tokens,
     config::{Config, Registration},
     field::{normalize_email, normalize_name},
-    http::guard::{AuthLayer, Authenticator},
-    password::{hasher::Hasher, policy::check},
+    http::{
+        error::Error,
+        guard::{AuthLayer, Authenticator},
+    },
+    limit::Limiter,
+    password::policy::check,
     role::SUPERADMIN,
     session::store::Sessions,
     user::{NewUser, store as user_store},
@@ -116,7 +120,6 @@ pub struct Kit {
     redis: ConnectionManager,
     authenticator: Arc<Authenticator>,
     mailer: Option<Arc<dyn crate::mail::Mailer>>,
-    hasher: Hasher,
     warned_non_noeviction: Arc<AtomicBool>,
 }
 
@@ -148,7 +151,15 @@ impl Kit {
         }
         let tokens = Tokens::new(&config).map_err(|_| SetupError::ShortSecret)?;
         let sessions = Sessions::new(&config, redis.clone());
-        let authenticator = Arc::new(Authenticator::new(&config, tokens, sessions, pool.clone()));
+        let limiter = Limiter::new(&config, redis.clone());
+        let authenticator = Arc::new(Authenticator::new(
+            &config,
+            tokens,
+            sessions,
+            pool.clone(),
+            crate::password::hasher::Hasher::new(4),
+            limiter,
+        ));
 
         Ok(Self {
             config,
@@ -156,7 +167,6 @@ impl Kit {
             redis,
             authenticator,
             mailer,
-            hasher: Hasher::new(4),
             warned_non_noeviction: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -190,6 +200,94 @@ impl Kit {
         AuthLayer::new(Arc::clone(&self.authenticator))
     }
 
+    pub fn routes(&self) -> Router {
+        crate::auth::routes().merge(crate::session::handler::routes())
+    }
+
+    /// Sets an account password and ends all of its sessions.
+    ///
+    /// A Redis error means the password has already changed.
+    pub async fn set_password(&self, email: &str, password: &str) -> Result<(), AccountError> {
+        let email =
+            normalize_email(email).map_err(|error| account_error(Error::Invalid(vec![error])))?;
+        let mut credentials = user_store::credentials(&self.pool, &email)
+            .await
+            .map_err(|error| account_error(error.into()))?
+            .ok_or(AccountError::NotFound)?;
+        check("password", password, &credentials.name, &email)
+            .map_err(|error| account_error(Error::Invalid(vec![error])))?;
+        if self
+            .authenticator
+            .hasher
+            .verify(password.to_owned(), Some(credentials.password_hash.clone()))
+            .await
+            .map_err(account_error)?
+        {
+            return Err(AccountError::Invalid(
+                "password must differ from the current password".to_owned(),
+            ));
+        }
+        let password_hash = self
+            .authenticator
+            .hasher
+            .hash(password.to_owned())
+            .await
+            .map_err(account_error)?;
+
+        for attempt in 0..3 {
+            if user_store::set_password(
+                &self.pool,
+                credentials.user_id,
+                credentials.auth_version,
+                &password_hash,
+            )
+            .await
+            .map_err(|error| account_error(error.into()))?
+            .is_some()
+            {
+                tracing::info!(user_id = %credentials.user_id, "password set by server command");
+                self.authenticator
+                    .sessions
+                    .delete_all(credentials.user_id, None)
+                    .await
+                    .map_err(account_error)?;
+                self.authenticator
+                    .limiter
+                    .clear(None, Some(&email))
+                    .await
+                    .map_err(account_error)?;
+                return Ok(());
+            }
+
+            credentials = user_store::credentials(&self.pool, &email)
+                .await
+                .map_err(|error| account_error(error.into()))?
+                .ok_or(AccountError::NotFound)?;
+            check("password", password, &credentials.name, &email)
+                .map_err(|error| account_error(Error::Invalid(vec![error])))?;
+            if self
+                .authenticator
+                .hasher
+                .verify(password.to_owned(), Some(credentials.password_hash.clone()))
+                .await
+                .map_err(account_error)?
+            {
+                return Err(AccountError::Invalid(
+                    "password must differ from the current password".to_owned(),
+                ));
+            }
+            if attempt == 2 {
+                return Err(AccountError::Internal(Box::new(std::io::Error::other(
+                    "password changed concurrently",
+                ))));
+            }
+        }
+
+        Err(AccountError::Internal(Box::new(std::io::Error::other(
+            "password update did not complete",
+        ))))
+    }
+
     pub async fn ping(&self) -> Result<(), redis::RedisError> {
         let mut connection = self.redis.clone();
         redis::cmd("PING")
@@ -218,22 +316,18 @@ impl Kit {
         email: &str,
         password: &str,
     ) -> Result<Uuid, AccountError> {
-        let name = normalize_name(name).map_err(|error| AccountError::Invalid(error.message))?;
-        let email = normalize_email(email).map_err(|error| AccountError::Invalid(error.message))?;
+        let name =
+            normalize_name(name).map_err(|error| account_error(Error::Invalid(vec![error])))?;
+        let email =
+            normalize_email(email).map_err(|error| account_error(Error::Invalid(vec![error])))?;
         check("password", password, &name, &email)
-            .map_err(|error| AccountError::Invalid(error.message))?;
+            .map_err(|error| account_error(Error::Invalid(vec![error])))?;
         let password_hash = self
+            .authenticator
             .hasher
             .hash(password.to_owned())
             .await
-            .map_err(|error| {
-                let source = match error {
-                    crate::http::error::Error::Internal(source) => source,
-                    _ => Box::new(std::io::Error::other("password hashing failed"))
-                        as Box<dyn StdError + Send + Sync>,
-                };
-                AccountError::Internal(source)
-            })?;
+            .map_err(account_error)?;
 
         user_store::insert(
             &self.pool,
@@ -245,15 +339,29 @@ impl Kit {
             },
         )
         .await
-        .map_err(|error| match error {
-            crate::http::error::Error::Conflict(_) => AccountError::EmailTaken,
-            crate::http::error::Error::Internal(source) => match source.downcast::<sqlx::Error>() {
-                Ok(error) => AccountError::Database(*error),
-                Err(source) => AccountError::Internal(source),
-            },
-            crate::http::error::Error::Unavailable(source) => AccountError::Internal(source),
-            _ => AccountError::Internal(Box::new(std::io::Error::other("user insertion failed"))),
-        })
+        .map_err(account_error)
+    }
+}
+
+fn account_error(error: Error) -> AccountError {
+    match error {
+        Error::Invalid(errors) => AccountError::Invalid(
+            errors
+                .into_iter()
+                .map(|error| error.message)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        Error::Conflict(_) => AccountError::EmailTaken,
+        Error::Internal(source) => match source.downcast::<sqlx::Error>() {
+            Ok(error) => AccountError::Database(*error),
+            Err(source) => AccountError::Internal(source),
+        },
+        Error::Unavailable(source) => match source.downcast::<redis::RedisError>() {
+            Ok(error) => AccountError::Redis(*error),
+            Err(source) => AccountError::Internal(source),
+        },
+        _ => AccountError::Internal(Box::new(std::io::Error::other("account operation failed"))),
     }
 }
 
