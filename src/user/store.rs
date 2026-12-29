@@ -1,9 +1,32 @@
-use sqlx::PgExecutor;
+use std::collections::BTreeSet;
+
+use sqlx::{PgConnection, PgExecutor};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{field::FieldError, http::error::Error};
+use crate::{
+    field::FieldError,
+    http::error::Error,
+    page::{Page, PageRequest},
+};
 
 use super::{Credentials, Identity, NewUser};
+
+pub(crate) struct Role {
+    pub id: Uuid,
+    pub name: String,
+    pub display_name: String,
+    pub permissions: BTreeSet<String>,
+}
+
+pub(crate) struct User {
+    pub id: Uuid,
+    pub name: String,
+    pub email: String,
+    pub role: Role,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
 
 pub(crate) async fn identity(
     db: impl PgExecutor<'_>,
@@ -34,6 +57,174 @@ pub(crate) async fn identity(
         role: row.role,
         permissions: row.permissions.unwrap_or_default().into_iter().collect(),
     }))
+}
+
+pub(crate) async fn role(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Role>, sqlx::Error> {
+    let row = sqlx::query!(
+        "SELECT r.id, r.name, r.display_name,
+                array_agg(p.resource || ':' || p.action ORDER BY p.resource, p.action)
+                    FILTER (WHERE p.id IS NOT NULL) AS permissions
+         FROM roles r
+         LEFT JOIN role_permissions rp ON rp.role_id = r.id
+         LEFT JOIN permissions p ON p.id = rp.permission_id
+         WHERE r.id = $1
+         GROUP BY r.id",
+        id,
+    )
+    .fetch_optional(db)
+    .await?;
+
+    Ok(row.map(|row| Role {
+        id: row.id,
+        name: row.name,
+        display_name: row.display_name,
+        permissions: row.permissions.unwrap_or_default().into_iter().collect(),
+    }))
+}
+
+pub(crate) async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<User>, sqlx::Error> {
+    let row = sqlx::query!(
+        "SELECT u.id, u.name, u.email, r.id AS role_id, r.name AS role_name,
+                r.display_name AS role_display_name,
+                array_agg(p.resource || ':' || p.action ORDER BY p.resource, p.action)
+                    FILTER (WHERE p.id IS NOT NULL) AS role_permissions,
+                u.created_at, u.updated_at
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         LEFT JOIN role_permissions rp ON rp.role_id = r.id
+         LEFT JOIN permissions p ON p.id = rp.permission_id
+         WHERE u.id = $1 AND u.deleted_at IS NULL
+         GROUP BY u.id, r.id",
+        id,
+    )
+    .fetch_optional(db)
+    .await?;
+
+    Ok(row.map(|row| User {
+        id: row.id,
+        name: row.name,
+        email: row.email,
+        role: Role {
+            id: row.role_id,
+            name: row.role_name,
+            display_name: row.role_display_name,
+            permissions: row
+                .role_permissions
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+        },
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }))
+}
+
+pub(crate) async fn list(
+    db: &mut PgConnection,
+    request: PageRequest,
+    search: Option<&str>,
+    include_superadmins: bool,
+) -> Result<Page<User>, sqlx::Error> {
+    let pattern = search.map(contains_pattern);
+    let items = sqlx::query!(
+        "SELECT u.id, u.name, u.email, r.id AS role_id, r.name AS role_name,
+                r.display_name AS role_display_name,
+                array_agg(p.resource || ':' || p.action ORDER BY p.resource, p.action)
+                    FILTER (WHERE p.id IS NOT NULL) AS role_permissions,
+                u.created_at, u.updated_at
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         LEFT JOIN role_permissions rp ON rp.role_id = r.id
+         LEFT JOIN permissions p ON p.id = rp.permission_id
+         WHERE ($1::boolean OR u.role_id <> $2::uuid)
+           AND ($3::text IS NULL OR u.name ILIKE $3 OR u.email ILIKE $3)
+           AND u.deleted_at IS NULL
+         GROUP BY u.id, r.id
+         ORDER BY u.created_at DESC, u.id DESC
+         LIMIT $4 OFFSET $5",
+        include_superadmins,
+        crate::role::SUPERADMIN,
+        pattern,
+        request.limit(),
+        request.offset(),
+    )
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .map(|row| User {
+        id: row.id,
+        name: row.name,
+        email: row.email,
+        role: Role {
+            id: row.role_id,
+            name: row.role_name,
+            display_name: row.role_display_name,
+            permissions: row
+                .role_permissions
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+        },
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+    .collect();
+    let total = sqlx::query_scalar!(
+        "SELECT count(*) AS \"count!\"
+         FROM users u
+         WHERE ($1::boolean OR u.role_id <> $2::uuid)
+           AND ($3::text IS NULL OR u.name ILIKE $3 OR u.email ILIKE $3)
+           AND u.deleted_at IS NULL",
+        include_superadmins,
+        crate::role::SUPERADMIN,
+        pattern,
+    )
+    .fetch_one(&mut *db)
+    .await?;
+
+    Ok(Page {
+        items,
+        total,
+        request,
+    })
+}
+
+pub(crate) async fn update(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    name: &str,
+    role_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query!(
+        "UPDATE users SET name = $2, role_id = $3, updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL",
+        id,
+        name,
+        role_id,
+    )
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub(crate) async fn soft_delete(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query!(
+        "UPDATE users SET deleted_at = now(), role_id = $2, updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL",
+        id,
+        crate::role::USER,
+    )
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+fn contains_pattern(search: &str) -> String {
+    let escaped = search
+        .replace('\\', r"\\")
+        .replace('%', r"\%")
+        .replace('_', r"\_");
+    format!("%{escaped}%")
 }
 
 pub(crate) async fn credentials(

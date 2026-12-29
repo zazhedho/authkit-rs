@@ -1,3 +1,5 @@
+pub(crate) mod rule;
+
 use uuid::Uuid;
 
 pub const SUPERADMIN: Uuid = Uuid::from_u128(1);

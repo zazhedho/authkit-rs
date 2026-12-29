@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\n         FROM users u\n         WHERE ($1::boolean OR u.role_id <> $2::uuid)\n           AND ($3::text IS NULL OR u.name ILIKE $3 OR u.email ILIKE $3)\n           AND u.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "04eed3cb5719325f2abe3d85fb8fa7cbdc24f67b8ccc9ad352f180cf717cbf16"
+}

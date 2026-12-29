@@ -204,7 +204,9 @@ impl Kit {
     }
 
     pub fn routes(&self) -> Router {
-        crate::auth::routes(&self.authenticator).merge(crate::session::handler::routes())
+        crate::auth::routes(&self.authenticator)
+            .merge(crate::session::handler::routes())
+            .merge(crate::user::routes())
     }
 
     /// Sets an account password and ends all of its sessions.

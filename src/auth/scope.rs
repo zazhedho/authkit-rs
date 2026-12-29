@@ -7,7 +7,6 @@ use uuid::Uuid;
 
 use crate::http::extract::{request_log_id, with_request_log_id};
 use crate::http::guard::from_parts;
-use crate::role::SUPERADMIN;
 #[cfg(feature = "testing")]
 use crate::role::USER;
 use crate::user::Identity;
@@ -26,7 +25,7 @@ pub struct Scope {
 
 impl Scope {
     pub fn has(&self, resource: &str, action: &str) -> bool {
-        self.role_id == SUPERADMIN || self.permissions.contains(&format!("{resource}:{action}"))
+        crate::role::rule::has(self.role_id, &self.permissions, resource, action)
     }
 
     pub(crate) fn from_identity(identity: Identity, session_id: Uuid) -> Self {

@@ -1,3 +1,4 @@
+mod handler;
 pub(crate) mod store;
 
 use std::collections::BTreeSet;
@@ -13,6 +14,14 @@ pub(crate) struct Identity {
     pub role: String,
     pub permissions: BTreeSet<String>,
 }
+
+impl Identity {
+    pub(crate) fn has(&self, resource: &str, action: &str) -> bool {
+        crate::role::rule::has(self.role_id, &self.permissions, resource, action)
+    }
+}
+
+pub(crate) use handler::routes;
 
 pub(crate) struct Credentials {
     pub user_id: Uuid,
