@@ -946,7 +946,8 @@ async fn correct_password_is_refused_during_an_email_pause(pool: PgPool) -> Test
     let mut connection = redis.clone();
     let _: String = redis::cmd("SET")
         .arg(&count_key)
-        .arg(5)
+        // High enough for the maximum pause, so a slow password check cannot outlast it.
+        .arg(25)
         .arg("PX")
         .arg(900_000)
         .query_async(&mut connection)
@@ -977,7 +978,7 @@ async fn correct_password_is_refused_during_an_email_pause(pool: PgPool) -> Test
         }
     })
     .await??;
-    assert!((1..=300_000).contains(&pttl));
+    assert!((200_000..=300_000).contains(&pttl));
     let wrong = wrong_task.await??;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
     assert_eq!(
@@ -1107,7 +1108,7 @@ async fn login_pair_and_email_limits_block_expected_attempts(pool: PgPool) -> Te
     assert!(pttl <= 1000);
     let extended: i64 = redis::cmd("PEXPIRE")
         .arg(&pause_key)
-        .arg(10_000)
+        .arg(300_000)
         .query_async(&mut connection)
         .await?;
     assert_eq!(extended, 1);
