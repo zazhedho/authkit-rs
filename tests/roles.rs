@@ -636,7 +636,7 @@ async fn a_role_in_use_cannot_be_deleted_until_its_user_is_deleted(pool: PgPool)
 }
 
 #[sqlx::test(migrations = false)]
-async fn role_update_rechecks_actor_permission_after_waiting_for_the_lock(
+async fn role_changes_recheck_actor_permission_after_waiting_for_the_lock(
     pool: PgPool,
 ) -> TestResult {
     let (kit, app) = context(pool.clone()).await?;
@@ -662,18 +662,18 @@ async fn role_update_rechecks_actor_permission_after_waiting_for_the_lock(
         .bind(AUTHORIZATION_LOCK_ID)
         .execute(&mut *lock)
         .await?;
-    let waiting_app = app.clone();
-    let request = tokio::spawn(async move {
-        call(
-            &waiting_app,
-            Method::PUT,
-            &format!("{ROLES}/{target_role}"),
-            Some(&token),
-            r#"{"display_name":"Changed","description":null}"#,
-        )
-        .await
+    let requests = [
+        ("", r#"{"display_name":"Changed","description":null}"#),
+        ("/permissions", r#"{"permission_ids":[]}"#),
+    ]
+    .map(|(suffix, body)| {
+        let (app, token) = (app.clone(), token.clone());
+        tokio::spawn(async move {
+            let path = format!("{ROLES}/{target_role}{suffix}");
+            call(&app, Method::PUT, &path, Some(&token), body).await
+        })
     });
-    wait_for_authorization_lock_waiters(&pool, 1).await?;
+    wait_for_authorization_lock_waiters(&pool, 2).await?;
     sqlx::query("DELETE FROM role_permissions WHERE role_id = $1 AND permission_id = $2")
         .bind(actor_role)
         .bind(update_permission)
@@ -681,7 +681,9 @@ async fn role_update_rechecks_actor_permission_after_waiting_for_the_lock(
         .await?;
     lock.commit().await?;
 
-    assert_eq!(request.await??.status, StatusCode::FORBIDDEN);
+    for request in requests {
+        assert_eq!(request.await??.status, StatusCode::FORBIDDEN);
+    }
     Ok(())
 }
 

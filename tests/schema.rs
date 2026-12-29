@@ -109,3 +109,32 @@ async fn authkit_schema_is_isolated_seeded_and_reversible(
     assert_eq!(role_names(&pool).await?, ["admin", "superadmin", "user"]);
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn permission_names_cannot_hold_the_separator(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    authkit::migrate(&pool).await?;
+    for (resource, action, constraint) in [
+        ("a:b", "c", Some("permissions_name_check")),
+        ("a", "b:c", Some("permissions_name_check")),
+        ("", "c", Some("permissions_name_check")),
+        ("a", "", Some("permissions_name_check")),
+        ("a.b", "c-d", None),
+    ] {
+        let result =
+            sqlx::query("INSERT INTO permissions (id, resource, action) VALUES ($1, $2, $3)")
+                .bind(Uuid::now_v7())
+                .bind(resource)
+                .bind(action)
+                .execute(&pool)
+                .await;
+        let violated = result
+            .as_ref()
+            .err()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|error| error.constraint());
+        assert_eq!(violated, constraint, "{resource:?} {action:?}");
+    }
+    Ok(())
+}
