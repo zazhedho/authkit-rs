@@ -27,11 +27,6 @@ pub async fn redis() -> Result<ConnectionManager, Box<dyn Error + Send + Sync>> 
         .map_err(|_| std::io::Error::other("cannot connect to test Redis").into())
 }
 
-pub async fn database() -> Result<PgPool, Box<dyn Error + Send + Sync>> {
-    let url = std::env::var("AUTHKIT_DATABASE_URL")?;
-    PgPool::connect(&url).await.map_err(Into::into)
-}
-
 pub fn unavailable_redis() -> Result<ConnectionManager, Box<dyn Error + Send + Sync>> {
     let client = redis::Client::open("redis://127.0.0.1:1/0")?;
     client

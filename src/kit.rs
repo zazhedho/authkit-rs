@@ -210,36 +210,28 @@ impl Kit {
     pub async fn set_password(&self, email: &str, password: &str) -> Result<(), AccountError> {
         let email =
             normalize_email(email).map_err(|error| account_error(Error::Invalid(vec![error])))?;
-        let mut credentials = user_store::credentials(&self.pool, &email)
-            .await
-            .map_err(|error| account_error(error.into()))?
-            .ok_or(AccountError::NotFound)?;
-        check("password", password, &credentials.name, &email)
-            .map_err(|error| account_error(Error::Invalid(vec![error])))?;
-        if self
-            .authenticator
-            .hasher
-            .verify(password.to_owned(), Some(credentials.password_hash.clone()))
-            .await
-            .map_err(account_error)?
-        {
-            return Err(AccountError::Invalid(
-                "password must differ from the current password".to_owned(),
-            ));
-        }
-        let password_hash = self
-            .authenticator
-            .hasher
-            .hash(password.to_owned())
-            .await
-            .map_err(account_error)?;
-
-        for attempt in 0..3 {
+        let mut password_hash = None;
+        for _ in 0..3 {
+            let credentials = user_store::credentials(&self.pool, &email)
+                .await
+                .map_err(|error| account_error(error.into()))?
+                .ok_or(AccountError::NotFound)?;
+            check("password", password, &credentials.name, &email)
+                .map_err(|error| account_error(Error::Invalid(vec![error])))?;
+            let hash = match password_hash.take() {
+                Some(hash) => hash,
+                None => self
+                    .authenticator
+                    .hasher
+                    .hash(password.to_owned())
+                    .await
+                    .map_err(account_error)?,
+            };
             if user_store::set_password(
                 &self.pool,
                 credentials.user_id,
                 credentials.auth_version,
-                &password_hash,
+                &hash,
             )
             .await
             .map_err(|error| account_error(error.into()))?
@@ -258,33 +250,11 @@ impl Kit {
                     .map_err(account_error)?;
                 return Ok(());
             }
-
-            credentials = user_store::credentials(&self.pool, &email)
-                .await
-                .map_err(|error| account_error(error.into()))?
-                .ok_or(AccountError::NotFound)?;
-            check("password", password, &credentials.name, &email)
-                .map_err(|error| account_error(Error::Invalid(vec![error])))?;
-            if self
-                .authenticator
-                .hasher
-                .verify(password.to_owned(), Some(credentials.password_hash.clone()))
-                .await
-                .map_err(account_error)?
-            {
-                return Err(AccountError::Invalid(
-                    "password must differ from the current password".to_owned(),
-                ));
-            }
-            if attempt == 2 {
-                return Err(AccountError::Internal(Box::new(std::io::Error::other(
-                    "password changed concurrently",
-                ))));
-            }
+            password_hash = Some(hash);
         }
 
         Err(AccountError::Internal(Box::new(std::io::Error::other(
-            "password update did not complete",
+            "password changed concurrently",
         ))))
     }
 

@@ -32,6 +32,7 @@ uuid = { version = "1", default-features = false, features = ["serde", "std", "v
 
 [dev-dependencies]
 serde_json = "1"
+time = { version = "0.3", features = ["parsing"] }
 
 [lints.rust]
 unsafe_code = "forbid"
