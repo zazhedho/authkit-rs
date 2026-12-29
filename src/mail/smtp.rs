@@ -212,7 +212,10 @@ mod tests {
         }
     }
 
-    fn server(starttls: bool) -> io::Result<(SocketAddr, thread::JoinHandle<io::Result<String>>)> {
+    fn server(
+        starttls: bool,
+        reject_recipient: bool,
+    ) -> io::Result<(SocketAddr, thread::JoinHandle<io::Result<String>>)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let handle = thread::spawn(move || {
@@ -244,7 +247,13 @@ mod tests {
                         b"250 local test\r\n".as_slice()
                     };
                     stream.write_all(response)?;
-                } else if line.starts_with("MAIL FROM:") || line.starts_with("RCPT TO:") {
+                } else if line.starts_with("MAIL FROM:") {
+                    stream.write_all(b"250 accepted\r\n")?;
+                } else if line.starts_with("RCPT TO:") {
+                    if reject_recipient {
+                        stream.write_all(b"550 recipient rejected\r\n")?;
+                        break;
+                    }
                     stream.write_all(b"250 accepted\r\n")?;
                 } else if line == "DATA\r\n" {
                     stream.write_all(b"354 send message\r\n")?;
@@ -274,7 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_tls_sends_plain_text_and_escaped_html() -> Result<(), Box<dyn std::error::Error>> {
-        let (address, server) = server(false)?;
+        let (address, server) = server(false, false)?;
         let mut options = options(address.ip().to_string(), address.port(), SmtpTls::None);
         options.app_name = "<b>Atlas & Co</b>".to_owned();
         let mailer = SmtpMailer::new(options)?;
@@ -297,7 +306,7 @@ mod tests {
     #[tokio::test]
     async fn starttls_fails_before_credentials_or_message_data_are_sent()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (address, server) = server(false)?;
+        let (address, server) = server(false, false)?;
         let mut options = options(address.ip().to_string(), address.port(), SmtpTls::StartTls);
         options.username = Some("smtp-user-secret".to_owned());
         options.password = Some("smtp-password-secret".to_owned());
@@ -335,7 +344,7 @@ mod tests {
     #[tokio::test]
     async fn password_reset_link_is_escaped_in_html_text_and_attribute()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (address, server) = server(false)?;
+        let (address, server) = server(false, false)?;
         let mailer = SmtpMailer::new(options(
             address.ip().to_string(),
             address.port(),
@@ -354,6 +363,37 @@ mod tests {
                 .contains("href=\"https://example.test/reset?a=1&amp;b=&quot;&lt;tag&gt;&quot;\"")
         );
         assert!(message.contains("2 minutes"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_password_reset_does_not_expose_link_or_recipient()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (address, server) = server(false, true)?;
+        let mailer = SmtpMailer::new(options(
+            address.ip().to_string(),
+            address.port(),
+            SmtpTls::None,
+        ))?;
+        let recipient = "reset-recipient@example.test";
+        let link = "https://example.test/reset?token=reset-token-secret";
+        let error = match mailer
+            .send_password_reset(recipient, link, Duration::from_secs(900))
+            .await
+        {
+            Ok(()) => return Err(io::Error::other("recipient rejection was accepted").into()),
+            Err(error) => error,
+        };
+        let transcript = transcript(server)?;
+        let debug = format!("{error:?}");
+        let display = error.to_string();
+
+        assert!(transcript.contains(recipient));
+        assert!(!transcript.contains(link));
+        for secret in [recipient, link] {
+            assert!(!debug.contains(secret));
+            assert!(!display.contains(secret));
+        }
         Ok(())
     }
 

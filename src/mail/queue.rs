@@ -61,14 +61,11 @@ impl Jobs {
     }
 
     pub(crate) async fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        self.closed.store(true, Ordering::Release);
         if let Ok(permits) = Arc::clone(&self.permits)
             .acquire_many_owned(CAPACITY as u32)
             .await
         {
-            self.permits.close();
             drop(permits);
         }
     }
@@ -126,6 +123,74 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_close_calls_each_wait_for_running_jobs() {
+        let jobs = Arc::new(Jobs::new());
+        let (release, wait) = oneshot::channel();
+        assert!(jobs.spawn(async move {
+            let _ = wait.await;
+        }));
+
+        let first = {
+            let jobs = Arc::clone(&jobs);
+            tokio::spawn(async move { jobs.close().await })
+        };
+        while !jobs.closed.load(Ordering::Acquire) {
+            yield_now().await;
+        }
+        let (second_started, wait_second_started) = oneshot::channel();
+        let second = {
+            let jobs = Arc::clone(&jobs);
+            tokio::spawn(async move {
+                let _ = second_started.send(());
+                jobs.close().await;
+            })
+        };
+        assert!(wait_second_started.await.is_ok());
+
+        assert!(!first.is_finished());
+        assert!(!second.is_finished());
+        assert!(!jobs.spawn(async {}));
+        let _ = release.send(());
+        assert!(first.await.is_ok());
+        assert!(second.await.is_ok());
+        assert!(!jobs.spawn(async {}));
+    }
+
+    #[tokio::test]
+    async fn a_close_retry_waits_after_the_first_close_is_cancelled() {
+        let jobs = Arc::new(Jobs::new());
+        let (release, wait) = oneshot::channel();
+        assert!(jobs.spawn(async move {
+            let _ = wait.await;
+        }));
+
+        let first = {
+            let jobs = Arc::clone(&jobs);
+            tokio::spawn(async move { jobs.close().await })
+        };
+        while !jobs.closed.load(Ordering::Acquire) {
+            yield_now().await;
+        }
+        first.abort();
+        assert!(first.await.is_err());
+
+        let (retry_started, wait_retry_started) = oneshot::channel();
+        let retry = {
+            let jobs = Arc::clone(&jobs);
+            tokio::spawn(async move {
+                let _ = retry_started.send(());
+                jobs.close().await;
+            })
+        };
+        assert!(wait_retry_started.await.is_ok());
+        assert!(!retry.is_finished());
+        assert!(!jobs.spawn(async {}));
+        let _ = release.send(());
+        assert!(retry.await.is_ok());
+        assert!(!jobs.spawn(async {}));
     }
 
     #[tokio::test(start_paused = true)]
