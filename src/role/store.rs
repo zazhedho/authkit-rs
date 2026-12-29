@@ -1,4 +1,4 @@
-use sqlx::{FromRow, PgConnection, PgExecutor};
+use sqlx::{PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -15,7 +15,6 @@ pub(crate) struct Role {
     pub permissions: Vec<Permission>,
 }
 
-#[derive(FromRow)]
 pub(crate) struct Permission {
     pub id: Uuid,
     pub resource: String,
@@ -23,7 +22,6 @@ pub(crate) struct Permission {
     pub description: Option<String>,
 }
 
-#[derive(FromRow)]
 struct RoleRow {
     id: Uuid,
     name: String,
@@ -34,7 +32,6 @@ struct RoleRow {
     updated_at: OffsetDateTime,
 }
 
-#[derive(FromRow)]
 struct RolePermissionRow {
     id: Uuid,
     name: String,
@@ -65,7 +62,8 @@ impl From<RoleRow> for Role {
 }
 
 pub(crate) async fn list(db: impl PgExecutor<'_>) -> Result<Vec<Role>, sqlx::Error> {
-    sqlx::query_as::<_, RoleRow>(
+    sqlx::query_as!(
+        RoleRow,
         "SELECT id, name, display_name, description, is_system, created_at, updated_at
          FROM roles ORDER BY name",
     )
@@ -75,18 +73,19 @@ pub(crate) async fn list(db: impl PgExecutor<'_>) -> Result<Vec<Role>, sqlx::Err
 }
 
 pub(crate) async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Role>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, RolePermissionRow>(
+    let rows = sqlx::query_as!(
+        RolePermissionRow,
         "SELECT r.id, r.name, r.display_name, r.description, r.is_system,
-                r.created_at, r.updated_at, p.id AS permission_id,
-                p.resource AS permission_resource, p.action AS permission_action,
-                p.description AS permission_description
+                r.created_at, r.updated_at, p.id AS \"permission_id?\",
+                p.resource AS \"permission_resource?\", p.action AS \"permission_action?\",
+                p.description AS \"permission_description?\"
          FROM roles r
          LEFT JOIN role_permissions rp ON rp.role_id = r.id
          LEFT JOIN permissions p ON p.id = rp.permission_id
          WHERE r.id = $1
          ORDER BY p.resource, p.action",
+        id,
     )
-    .bind(id)
     .fetch_all(db)
     .await?;
     let Some(first) = rows.first() else {
@@ -117,7 +116,8 @@ pub(crate) async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Role
 }
 
 pub(crate) async fn permissions(db: impl PgExecutor<'_>) -> Result<Vec<Permission>, sqlx::Error> {
-    sqlx::query_as::<_, Permission>(
+    sqlx::query_as!(
+        Permission,
         "SELECT id, resource, action, description FROM permissions
          ORDER BY resource, action",
     )
@@ -129,11 +129,12 @@ pub(crate) async fn permissions_by_ids(
     db: impl PgExecutor<'_>,
     ids: Vec<Uuid>,
 ) -> Result<Vec<Permission>, sqlx::Error> {
-    sqlx::query_as::<_, Permission>(
+    sqlx::query_as!(
+        Permission,
         "SELECT id, resource, action, description FROM permissions
          WHERE id = ANY($1) ORDER BY resource, action",
+        &ids,
     )
-    .bind(ids)
     .fetch_all(db)
     .await
 }
@@ -145,14 +146,14 @@ pub(crate) async fn insert(
     description: Option<&str>,
 ) -> Result<Uuid, Error> {
     let id = Uuid::now_v7();
-    match sqlx::query(
+    match sqlx::query!(
         "INSERT INTO roles (id, name, display_name, description)
          VALUES ($1, $2, $3, $4)",
+        id,
+        name,
+        display_name,
+        description,
     )
-    .bind(id)
-    .bind(name)
-    .bind(display_name)
-    .bind(description)
     .execute(db)
     .await
     {
@@ -179,21 +180,20 @@ pub(crate) async fn update(
     display_name: &str,
     description: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
+    let result = sqlx::query!(
         "UPDATE roles SET display_name = $2, description = $3, updated_at = now()
          WHERE id = $1",
+        id,
+        display_name,
+        description,
     )
-    .bind(id)
-    .bind(display_name)
-    .bind(description)
     .execute(db)
     .await?;
     Ok(result.rows_affected() == 1)
 }
 
 pub(crate) async fn delete(db: impl PgExecutor<'_>, id: Uuid) -> Result<bool, Error> {
-    match sqlx::query("DELETE FROM roles WHERE id = $1")
-        .bind(id)
+    match sqlx::query!("DELETE FROM roles WHERE id = $1", id)
         .execute(db)
         .await
     {
@@ -219,16 +219,16 @@ pub(crate) async fn replace_permissions(
     role_id: Uuid,
     ids: &[Uuid],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM role_permissions WHERE role_id = $1")
-        .bind(role_id)
+    sqlx::query!("DELETE FROM role_permissions WHERE role_id = $1", role_id)
         .execute(&mut *db)
         .await?;
-    for id in ids {
-        sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2)")
-            .bind(role_id)
-            .bind(id)
-            .execute(&mut *db)
-            .await?;
-    }
+    sqlx::query!(
+        "INSERT INTO role_permissions (role_id, permission_id)
+         SELECT $1, unnest($2::uuid[])",
+        role_id,
+        ids,
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }

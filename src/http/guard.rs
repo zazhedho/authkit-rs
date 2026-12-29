@@ -359,7 +359,11 @@ mod tests {
         crate::migrate(&pool).await?;
         let url = std::env::var("AUTHKIT_TEST_REDIS_URL")?;
         let client = redis::Client::open(url.as_str())?;
-        let redis = client.get_connection_manager().await?;
+        let redis = client
+            .get_connection_manager_with_config(
+                ConnectionManagerConfig::new().set_response_timeout(Some(Duration::from_secs(30))),
+            )
+            .await?;
         let mut config = Config::new(
             format!("authkit-guard-{}", Uuid::now_v7()),
             "guard-test-secret-long-enough-for-hs256",

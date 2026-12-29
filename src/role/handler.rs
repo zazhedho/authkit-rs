@@ -3,10 +3,8 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Router,
-    extract::Request,
     http::StatusCode,
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -18,7 +16,7 @@ use crate::{
     http::{
         error::Error,
         extract::{Json, Path},
-        guard::{Authenticator, can, from_parts},
+        guard::{Authenticator, can},
         handler::{forbidden, format_timestamp, internal, require},
         response::{request_id, success, success_empty},
     },
@@ -80,45 +78,17 @@ pub(crate) fn routes() -> Router {
             "/roles/{id}",
             get(get_role)
                 .route_layer(can("roles", "view"))
-                .route_layer(middleware::from_fn(hide_superadmin))
-                .merge(
-                    put(update)
-                        .route_layer(can("roles", "update"))
-                        .route_layer(middleware::from_fn(hide_superadmin)),
-                )
-                .merge(
-                    delete(remove)
-                        .route_layer(can("roles", "delete"))
-                        .route_layer(middleware::from_fn(hide_superadmin)),
-                ),
+                .merge(put(update).route_layer(can("roles", "update")))
+                .merge(delete(remove).route_layer(can("roles", "delete"))),
         )
         .route(
             "/roles/{id}/permissions",
-            put(replace_permissions)
-                .route_layer(can("roles", "update"))
-                .route_layer(middleware::from_fn(hide_superadmin)),
+            put(replace_permissions).route_layer(can("roles", "update")),
         )
         .route(
             "/permissions",
             get(list_permissions).route_layer(can("roles", "view")),
         )
-}
-
-async fn hide_superadmin(request: Request, next: Next) -> Response {
-    let role_id = request
-        .uri()
-        .path()
-        .split('/')
-        .find_map(|segment| Uuid::parse_str(segment).ok());
-    let (mut parts, body) = request.into_parts();
-    let scope = match from_parts(&mut parts).await {
-        Ok(scope) => scope,
-        Err(error) => return error.into_response(),
-    };
-    if role_id == Some(SUPERADMIN) && scope.role_id() != SUPERADMIN {
-        return Error::NotFound("The role does not exist").into_response();
-    }
-    next.run(Request::from_parts(parts, body)).await
 }
 
 async fn create(

@@ -924,7 +924,7 @@ async fn correct_password_is_refused_during_an_email_pause(pool: PgPool) -> Test
 
     authkit::migrate(&pool).await?;
     let mut config = common::config();
-    config.limits.email_max_delay = Duration::from_secs(1);
+    config.limits.email_max_delay = Duration::from_secs(5 * 60);
     let app_name = config.app_name.clone();
     let redis = common::redis().await?;
     let kit = Kit::new(config, pool.clone(), redis.clone(), None)?;
@@ -977,13 +977,7 @@ async fn correct_password_is_refused_during_an_email_pause(pool: PgPool) -> Test
         }
     })
     .await??;
-    assert!(pttl <= 1000);
-    let extended: i64 = redis::cmd("PEXPIRE")
-        .arg(&pause_key)
-        .arg(10_000)
-        .query_async(&mut connection)
-        .await?;
-    assert_eq!(extended, 1);
+    assert!((1..=300_000).contains(&pttl));
     let wrong = wrong_task.await??;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
     assert_eq!(

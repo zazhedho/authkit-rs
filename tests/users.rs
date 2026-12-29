@@ -56,6 +56,29 @@ async fn admin_crud_list_pagination_and_literal_search(pool: PgPool) -> TestResu
     .await?;
     let token = login(&app, "users-admin@example.test").await?;
 
+    let bad_page = call(
+        &app,
+        Method::GET,
+        &format!("{USERS}?page=abc"),
+        Some(&token),
+        "",
+    )
+    .await?;
+    assert_eq!(bad_page.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_page.body,
+        serde_json::json!({
+            "log_id": bad_page.body["log_id"],
+            "code": 400,
+            "status": false,
+            "message": "Invalid request",
+            "error": [{
+                "code": "bad_request",
+                "message": "The query string is invalid"
+            }]
+        })
+    );
+
     let created = call(
         &app,
         Method::POST,

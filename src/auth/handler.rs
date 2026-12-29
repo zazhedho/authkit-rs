@@ -369,7 +369,7 @@ mod tests {
         Router,
         http::{HeaderValue, Method, StatusCode, header::AUTHORIZATION},
     };
-    use redis::aio::ConnectionManager;
+    use redis::aio::{ConnectionManager, ConnectionManagerConfig};
     use sqlx::PgPool;
     use uuid::Uuid;
 
@@ -395,7 +395,12 @@ mod tests {
     async fn redis() -> Result<ConnectionManager, Box<dyn StdError + Send + Sync>> {
         let url = std::env::var("AUTHKIT_TEST_REDIS_URL")?;
         let client = redis::Client::open(url.as_str())?;
-        Ok(client.get_connection_manager().await?)
+        Ok(client
+            .get_connection_manager_with_config(
+                ConnectionManagerConfig::new()
+                    .set_response_timeout(Some(std::time::Duration::from_secs(30))),
+            )
+            .await?)
     }
 
     #[sqlx::test(migrations = false)]

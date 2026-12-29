@@ -425,7 +425,7 @@ mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use redis::aio::ConnectionManager;
+    use redis::aio::{ConnectionManager, ConnectionManagerConfig};
     use uuid::Uuid;
 
     use crate::config::Config;
@@ -494,7 +494,11 @@ mod tests {
     async fn context() -> Result<Context, Box<dyn Error + Send + Sync>> {
         let url = std::env::var("AUTHKIT_TEST_REDIS_URL")?;
         let client = redis::Client::open(url.as_str())?;
-        let redis = client.get_connection_manager().await?;
+        let redis = client
+            .get_connection_manager_with_config(
+                ConnectionManagerConfig::new().set_response_timeout(Some(Duration::from_secs(30))),
+            )
+            .await?;
         let app_name = format!(
             "authkit-task5-test-{}-{}",
             std::process::id(),

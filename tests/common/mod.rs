@@ -256,7 +256,9 @@ pub async fn redis() -> Result<ConnectionManager, Box<dyn Error + Send + Sync>> 
     let client = redis::Client::open(url.as_str())
         .map_err(|_| std::io::Error::other("AUTHKIT_TEST_REDIS_URL is invalid"))?;
     client
-        .get_connection_manager()
+        .get_connection_manager_with_config(
+            ConnectionManagerConfig::new().set_response_timeout(Some(Duration::from_secs(30))),
+        )
         .await
         .map_err(|_| std::io::Error::other("cannot connect to test Redis").into())
 }

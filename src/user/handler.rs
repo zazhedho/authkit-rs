@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Router,
-    extract::Query,
     http::StatusCode,
     response::Response,
     routing::{delete, get, post, put},
@@ -15,7 +14,7 @@ use crate::{
     field::{FieldError, normalize_email, normalize_name},
     http::{
         error::{Error, error_chain},
-        extract::{Json, Path},
+        extract::{Json, Path, Query},
         guard::{Authenticator, can},
         handler::{forbidden, format_timestamp, internal, require},
         response::{paginated, request_id, success, success_empty},

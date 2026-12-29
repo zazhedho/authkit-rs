@@ -17,7 +17,6 @@ pub(crate) struct Json<T>(pub(crate) T);
 
 #[derive(FromRequestParts)]
 #[from_request(via(axum::extract::Query), rejection(Error))]
-#[cfg(test)]
 pub(crate) struct Query<T>(pub(crate) T);
 
 #[derive(FromRequestParts)]

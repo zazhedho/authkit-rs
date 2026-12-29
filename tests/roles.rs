@@ -262,15 +262,22 @@ async fn system_roles_and_superadmin_visibility_follow_the_actor(pool: PgPool) -
         ),
     ] {
         for actor_token in [&token, &admin_token] {
-            let hidden = call(
-                &app,
-                method.clone(),
-                &format!("{ROLES}/{SUPERADMIN}{suffix}"),
-                Some(actor_token),
-                &body,
-            )
-            .await?;
-            assert_eq!(hidden.status, StatusCode::NOT_FOUND);
+            for role_id in [SUPERADMIN, Uuid::now_v7()] {
+                let hidden = call(
+                    &app,
+                    method.clone(),
+                    &format!("{ROLES}/{role_id}{suffix}"),
+                    Some(actor_token),
+                    &body,
+                )
+                .await?;
+                let expected = if actor_token == &token || method == Method::GET {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                assert_eq!(hidden.status, expected);
+            }
         }
     }
     for (method, path, body) in [
