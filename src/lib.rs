@@ -11,6 +11,7 @@ mod auth;
 mod config;
 mod kit;
 mod mail;
+mod otp;
 pub mod role;
 mod session;
 

@@ -41,7 +41,7 @@ pub(crate) async fn credentials(
     email: &str,
 ) -> Result<Option<Credentials>, sqlx::Error> {
     sqlx::query!(
-        "SELECT id AS user_id, name, password_hash, auth_version
+        "SELECT id AS user_id, name, email, password_hash, auth_version
          FROM users
          WHERE email = $1 AND deleted_at IS NULL",
         email,
@@ -52,6 +52,30 @@ pub(crate) async fn credentials(
         row.map(|row| Credentials {
             user_id: row.user_id,
             name: row.name,
+            email: row.email,
+            password_hash: row.password_hash,
+            auth_version: row.auth_version,
+        })
+    })
+}
+
+pub(crate) async fn credentials_by_id(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+) -> Result<Option<Credentials>, sqlx::Error> {
+    sqlx::query!(
+        "SELECT id AS user_id, name, email, password_hash, auth_version
+         FROM users
+         WHERE id = $1 AND deleted_at IS NULL",
+        id,
+    )
+    .fetch_optional(db)
+    .await
+    .map(|row| {
+        row.map(|row| Credentials {
+            user_id: row.user_id,
+            name: row.name,
+            email: row.email,
             password_hash: row.password_hash,
             auth_version: row.auth_version,
         })

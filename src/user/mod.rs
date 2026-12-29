@@ -17,6 +17,7 @@ pub(crate) struct Identity {
 pub(crate) struct Credentials {
     pub user_id: Uuid,
     pub name: String,
+    pub email: String,
     pub password_hash: String,
     pub auth_version: i64,
 }

@@ -14,7 +14,7 @@ use sqlx::PgPool;
 use tower::{Layer, Service};
 
 use crate::auth::{scope::Scope, token::Tokens};
-use crate::config::Config;
+use crate::config::{Config, Registration};
 use crate::http::{
     error::{Error, error_chain},
     extract::{request_log_id, with_request_log_id},
@@ -24,6 +24,7 @@ use crate::user::store as user_store;
 use crate::{
     limit::Limiter,
     mail::{Jobs, Mailer},
+    otp::Otp,
     password::hasher::Hasher,
     session::store::Sessions,
 };
@@ -53,10 +54,17 @@ pub(crate) struct Authenticator {
     pub(crate) pool: PgPool,
     pub(crate) hasher: Hasher,
     pub(crate) limiter: Limiter,
+    pub(crate) otp: Otp,
     pub(crate) mailer: Option<Arc<dyn Mailer>>,
     pub(crate) jobs: Jobs,
+    pub(crate) registration: Registration,
     pub(crate) access_ttl: Duration,
     pub(crate) auth_per_minute: u32,
+    pub(crate) register_per_minute: u32,
+    pub(crate) otp_ttl: Duration,
+    pub(crate) reset_ttl: Duration,
+    pub(crate) resend_cooldown: Duration,
+    pub(crate) password_reset_url: Option<String>,
     #[cfg(feature = "testing")]
     test_mode: Option<TestMode>,
 }
@@ -86,6 +94,7 @@ impl Authenticator {
         limiter: Limiter,
         mailer: Option<Arc<dyn Mailer>>,
     ) -> Self {
+        let otp = Otp::new(tokens.otp_key());
         Self {
             trusted_proxies: config.trusted_proxies.clone(),
             tokens,
@@ -93,10 +102,17 @@ impl Authenticator {
             pool,
             hasher,
             limiter,
+            otp,
             mailer,
             jobs: Jobs::new(),
+            registration: config.registration,
             access_ttl: config.access_ttl,
             auth_per_minute: config.limits.auth_per_minute,
+            register_per_minute: config.limits.register_per_minute,
+            otp_ttl: config.otp_ttl,
+            reset_ttl: config.reset_ttl,
+            resend_cooldown: config.resend_cooldown,
+            password_reset_url: config.password_reset_url.clone(),
             #[cfg(feature = "testing")]
             test_mode: None,
         }

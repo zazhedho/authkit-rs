@@ -56,7 +56,7 @@ struct RefreshInput {
 }
 
 #[derive(Serialize)]
-struct ProfileReply {
+pub(super) struct ProfileReply {
     id: Uuid,
     name: String,
     email: String,
@@ -76,7 +76,7 @@ impl From<Identity> for ProfileReply {
     }
 }
 
-pub(crate) fn routes() -> Router {
+pub(crate) fn routes(auth: &Authenticator) -> Router {
     let public = Router::new()
         .route(
             "/auth/login",
@@ -94,7 +94,11 @@ pub(crate) fn routes() -> Router {
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me).put(update_me))
         .route_layer(signed_in());
-    public.merge(password).merge(protected)
+    public
+        .merge(password)
+        .merge(protected)
+        .merge(super::register::routes(auth.registration))
+        .merge(crate::password::reset::routes(auth.mailer.is_some()))
 }
 
 pub(crate) async fn start_session(
@@ -288,7 +292,9 @@ async fn change_password(
     Ok(success(StatusCode::OK, token))
 }
 
-async fn auth_limit(request: Request, next: Next) -> Response {
+pub(crate) async fn auth_limit(request: Request, next: Next) -> Response {
+    let is_register = request.uri().path().ends_with("/auth/register")
+        || request.uri().path().ends_with("/auth/register/otp");
     let (mut parts, body) = request.into_parts();
     let ClientIp(ip) = match ClientIp::from_request_parts(&mut parts, &()).await {
         Ok(client) => client,
@@ -298,11 +304,12 @@ async fn auth_limit(request: Request, next: Next) -> Response {
         return Error::Internal(Box::new(std::io::Error::other("auth layer is missing")))
             .into_response();
     };
-    if let Err(error) = auth
-        .limiter
-        .per_minute("auth", ip, auth.auth_per_minute)
-        .await
-    {
+    let (group, limit) = if is_register {
+        ("register", auth.register_per_minute)
+    } else {
+        ("auth", auth.auth_per_minute)
+    };
+    if let Err(error) = auth.limiter.per_minute(group, ip, limit).await {
         return error.into_response();
     }
     next.run(Request::from_parts(parts, body)).await
@@ -440,7 +447,10 @@ mod tests {
         .map_err(|_| std::io::Error::other("current session creation failed"))?;
 
         let app = Router::new()
-            .nest("/api", super::routes().merge(handler::routes()))
+            .nest(
+                "/api",
+                super::routes(&authenticator).merge(handler::routes()),
+            )
             .layer(AuthLayer::new(Arc::clone(&authenticator)));
         let mut http_request = request(Method::GET, "/api/auth/me", Some(ID), "");
         http_request.headers_mut().insert(

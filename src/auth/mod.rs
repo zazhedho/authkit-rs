@@ -1,4 +1,5 @@
 mod handler;
+mod register;
 pub(crate) mod scope;
 pub(crate) mod token;
 
@@ -11,4 +12,4 @@ pub(crate) struct TokenReply {
     pub(crate) expires_in: u64,
 }
 
-pub(crate) use handler::{routes, start_session};
+pub(crate) use handler::{auth_limit, routes, start_session};
