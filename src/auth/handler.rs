@@ -417,6 +417,7 @@ mod tests {
             pool.clone(),
             Hasher::new(4),
             Limiter::new(&config, redis),
+            None,
         ));
         let client = ClientInfo {
             ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),

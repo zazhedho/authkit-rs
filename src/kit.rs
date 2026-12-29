@@ -119,7 +119,6 @@ pub struct Kit {
     pool: PgPool,
     redis: ConnectionManager,
     authenticator: Arc<Authenticator>,
-    mailer: Option<Arc<dyn crate::mail::Mailer>>,
     warned_non_noeviction: Arc<AtomicBool>,
 }
 
@@ -159,6 +158,7 @@ impl Kit {
             pool.clone(),
             crate::password::hasher::Hasher::new(4),
             limiter,
+            mailer,
         ));
 
         Ok(Self {
@@ -166,7 +166,6 @@ impl Kit {
             pool,
             redis,
             authenticator,
-            mailer,
             warned_non_noeviction: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -198,6 +197,10 @@ impl Kit {
 
     pub fn layer(&self) -> AuthLayer {
         AuthLayer::new(Arc::clone(&self.authenticator))
+    }
+
+    pub async fn close(&self) {
+        self.authenticator.jobs.close().await;
     }
 
     pub fn routes(&self) -> Router {

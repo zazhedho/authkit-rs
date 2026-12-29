@@ -21,7 +21,12 @@ use crate::http::{
     response::request_id,
 };
 use crate::user::store as user_store;
-use crate::{limit::Limiter, password::hasher::Hasher, session::store::Sessions};
+use crate::{
+    limit::Limiter,
+    mail::{Jobs, Mailer},
+    password::hasher::Hasher,
+    session::store::Sessions,
+};
 
 const FORBIDDEN_MESSAGE: &str = "The account lacks this permission";
 
@@ -48,6 +53,8 @@ pub(crate) struct Authenticator {
     pub(crate) pool: PgPool,
     pub(crate) hasher: Hasher,
     pub(crate) limiter: Limiter,
+    pub(crate) mailer: Option<Arc<dyn Mailer>>,
+    pub(crate) jobs: Jobs,
     pub(crate) access_ttl: Duration,
     pub(crate) auth_per_minute: u32,
     #[cfg(feature = "testing")]
@@ -77,6 +84,7 @@ impl Authenticator {
         pool: PgPool,
         hasher: Hasher,
         limiter: Limiter,
+        mailer: Option<Arc<dyn Mailer>>,
     ) -> Self {
         Self {
             trusted_proxies: config.trusted_proxies.clone(),
@@ -85,6 +93,8 @@ impl Authenticator {
             pool,
             hasher,
             limiter,
+            mailer,
+            jobs: Jobs::new(),
             access_ttl: config.access_ttl,
             auth_per_minute: config.limits.auth_per_minute,
             #[cfg(feature = "testing")]

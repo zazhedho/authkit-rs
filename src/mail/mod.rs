@@ -2,6 +2,12 @@ use std::{error::Error, fmt, time::Duration};
 
 use async_trait::async_trait;
 
+mod queue;
+mod smtp;
+
+pub(crate) use queue::Jobs;
+pub use smtp::{SmtpMailer, SmtpOptions, SmtpTls};
+
 pub struct MailError(&'static str);
 
 impl MailError {
