@@ -28,6 +28,10 @@ impl Scope {
         crate::role::rule::has(self.role_id, &self.permissions, resource, action)
     }
 
+    pub(crate) fn role_id(&self) -> Uuid {
+        self.role_id
+    }
+
     pub(crate) fn from_identity(identity: Identity, session_id: Uuid) -> Self {
         Self {
             user_id: identity.user_id,

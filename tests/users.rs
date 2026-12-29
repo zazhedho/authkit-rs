@@ -1,6 +1,6 @@
 mod common;
 
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{error::Error, time::Duration};
 
 use authkit::{
     Kit,
@@ -13,17 +13,13 @@ use axum::{
 use serde_json::Value;
 use sqlx::PgPool;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{
-    sync::{Barrier, Mutex},
-    task::JoinSet,
-};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 const USERS: &str = "/api/users";
 const AUTHORIZATION_LOCK_ID: i64 = 0x617574686b6974;
-static USER_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
 async fn context(pool: PgPool) -> Result<(Kit, Router), Box<dyn Error + Send + Sync>> {
     authkit::migrate(&pool).await?;
@@ -93,33 +89,65 @@ fn has_error(body: &Value, field: &str, code: &str) -> bool {
     })
 }
 
-async fn wait_for_authorization_lock(pool: &PgPool) -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn authorization_lock_waiters(pool: &PgPool) -> Result<i64, Box<dyn Error + Send + Sync>> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks
+         WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND locktype = 'advisory' AND NOT granted AND objsubid = 1
+           AND classid = (($1::bigint >> 32)::oid)
+           AND objid = ($1::bigint & 4294967295)::oid",
+    )
+    .bind(AUTHORIZATION_LOCK_ID)
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
+}
+
+async fn wait_for_authorization_lock_waiters(
+    pool: &PgPool,
+    expected: i64,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let is_waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM pg_locks
-                 WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
-                   AND classid = (($1::bigint >> 32)::oid)
-                   AND objid = ($1::bigint & 4294967295)::oid
-             )",
-        )
-        .bind(AUTHORIZATION_LOCK_ID)
-        .fetch_one(pool)
-        .await?;
-        if is_waiting {
+        if authorization_lock_waiters(pool).await? >= expected {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err("user request never waited for the authorization lock".into());
+            return Err(format!(
+                "fewer than {expected} user requests waited for the authorization lock"
+            )
+            .into());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
+async fn call_without_authorization_lock_wait(
+    pool: &PgPool,
+    app: &Router,
+    method: Method,
+    path: String,
+    token: String,
+    body: String,
+) -> Result<common::Reply, Box<dyn Error + Send + Sync>> {
+    let app = app.clone();
+    let mut request =
+        tokio::spawn(async move { call(&app, method, &path, Some(&token), &body).await });
+    loop {
+        tokio::select! {
+            response = &mut request => return response?,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                if authorization_lock_waiters(pool).await? > 0 {
+                    request.abort();
+                    return Err("user request waited for the shared authorization lock".into());
+                }
+            }
+        }
+    }
+}
+
 #[sqlx::test(migrations = false)]
 async fn admin_crud_list_pagination_and_literal_search(pool: PgPool) -> TestResult {
-    let _serial = USER_TEST_LOCK.lock().await;
     let (kit, app) = context(pool.clone()).await?;
     let admin = account(
         &kit,
@@ -276,10 +304,107 @@ async fn admin_crud_list_pagination_and_literal_search(pool: PgPool) -> TestResu
 }
 
 #[sqlx::test(migrations = false)]
+async fn user_route_guards_and_reads_do_not_wait_for_the_authorization_lock(
+    pool: PgPool,
+) -> TestResult {
+    let (kit, app) = context(pool.clone()).await?;
+    account(
+        &kit,
+        &pool,
+        "Route Admin",
+        "route-admin@example.test",
+        ADMIN,
+    )
+    .await?;
+    account(&kit, &pool, "Route User", "route-user@example.test", USER).await?;
+    let target = account(
+        &kit,
+        &pool,
+        "Route Target",
+        "route-target@example.test",
+        USER,
+    )
+    .await?;
+    let admin_token = login(&app, "route-admin@example.test").await?;
+    let ordinary_token = login(&app, "route-user@example.test").await?;
+
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(AUTHORIZATION_LOCK_ID)
+        .execute(&mut *lock)
+        .await?;
+
+    let denied_body = serde_json::json!({"name": "Denied", "role_id": USER}).to_string();
+    let requests = [
+        (
+            Method::GET,
+            USERS.to_owned(),
+            ordinary_token.clone(),
+            String::new(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::GET,
+            format!("{USERS}/{target}"),
+            ordinary_token.clone(),
+            String::new(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::POST,
+            USERS.to_owned(),
+            ordinary_token.clone(),
+            serde_json::json!({
+                "name": "Denied",
+                "email": "denied-create@example.test",
+                "password": "Strong@Pass9",
+                "role_id": USER,
+            })
+            .to_string(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::PUT,
+            format!("{USERS}/{target}"),
+            ordinary_token.clone(),
+            denied_body.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::DELETE,
+            format!("{USERS}/{target}"),
+            ordinary_token,
+            String::new(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::GET,
+            USERS.to_owned(),
+            admin_token.clone(),
+            String::new(),
+            StatusCode::OK,
+        ),
+        (
+            Method::GET,
+            format!("{USERS}/{target}"),
+            admin_token,
+            String::new(),
+            StatusCode::OK,
+        ),
+    ];
+    for (method, path, token, body, expected) in requests {
+        let response =
+            call_without_authorization_lock_wait(&pool, &app, method, path, token, body).await?;
+        assert_eq!(response.status, expected);
+    }
+    lock.rollback().await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
 async fn stronger_roles_are_visible_but_not_manageable_and_superadmins_are_hidden(
     pool: PgPool,
 ) -> TestResult {
-    let _serial = USER_TEST_LOCK.lock().await;
     let (kit, app) = context(pool.clone()).await?;
     let admin = account(
         &kit,
@@ -313,6 +438,14 @@ async fn stronger_roles_are_visible_but_not_manageable_and_superadmins_are_hidde
         strong_role,
     )
     .await?;
+    let ordinary = account(
+        &kit,
+        &pool,
+        "Ordinary User",
+        "ordinary-user@example.test",
+        USER,
+    )
+    .await?;
 
     let create_stronger = call(
         &app,
@@ -337,7 +470,7 @@ async fn stronger_roles_are_visible_but_not_manageable_and_superadmins_are_hidde
         "",
     )
     .await?;
-    assert_eq!(view_stronger.status, StatusCode::FORBIDDEN);
+    assert_eq!(view_stronger.status, StatusCode::OK);
     let update_stronger = call(
         &app,
         Method::PUT,
@@ -347,6 +480,30 @@ async fn stronger_roles_are_visible_but_not_manageable_and_superadmins_are_hidde
     )
     .await?;
     assert_eq!(update_stronger.status, StatusCode::FORBIDDEN);
+    let delete_stronger = call(
+        &app,
+        Method::DELETE,
+        &format!("{USERS}/{stronger}"),
+        Some(&token),
+        "",
+    )
+    .await?;
+    assert_eq!(delete_stronger.status, StatusCode::FORBIDDEN);
+
+    let assign_stronger_on_update = call(
+        &app,
+        Method::PUT,
+        &format!("{USERS}/{ordinary}"),
+        Some(&token),
+        &serde_json::json!({"name": "Ordinary User", "role_id": strong_role}).to_string(),
+    )
+    .await?;
+    assert_eq!(assign_stronger_on_update.status, StatusCode::FORBIDDEN);
+    let ordinary_role: Uuid = sqlx::query_scalar("SELECT role_id FROM users WHERE id = $1")
+        .bind(ordinary)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(ordinary_role, USER);
 
     let superadmin = kit
         .create_superadmin(
@@ -396,20 +553,33 @@ async fn stronger_roles_are_visible_but_not_manageable_and_superadmins_are_hidde
 
     let list = call(&app, Method::GET, USERS, Some(&token), "").await?;
     assert_eq!(list.status, StatusCode::OK);
-    assert_eq!(list.body["total_data"], 2);
+    assert_eq!(list.body["total_data"], 3);
     assert!(list.body["data"].as_array().is_some_and(|users| {
         users.iter().any(|user| user["id"] == stronger.to_string())
+            && users.iter().any(|user| user["id"] == ordinary.to_string())
             && users
                 .iter()
                 .all(|user| user["id"] != superadmin.to_string())
     }));
+    for search in ["Hidden%20Superadmin", "hidden-superadmin%40example.test"] {
+        let hidden_search = call(
+            &app,
+            Method::GET,
+            &format!("{USERS}?search={search}"),
+            Some(&token),
+            "",
+        )
+        .await?;
+        assert_eq!(hidden_search.status, StatusCode::OK);
+        assert_eq!(hidden_search.body["total_data"], 0);
+        assert_eq!(hidden_search.body["data"], serde_json::json!([]));
+    }
     assert_ne!(admin, superadmin);
     Ok(())
 }
 
 #[sqlx::test(migrations = false)]
 async fn self_management_and_missing_role_validation(pool: PgPool) -> TestResult {
-    let _serial = USER_TEST_LOCK.lock().await;
     let (kit, app) = context(pool.clone()).await?;
     let admin = account(&kit, &pool, "Self Owner", "self-owner@example.test", ADMIN).await?;
     let token = login(&app, "self-owner@example.test").await?;
@@ -508,7 +678,6 @@ async fn self_management_and_missing_role_validation(pool: PgPool) -> TestResult
 
 #[sqlx::test(migrations = false)]
 async fn deleting_user_revokes_sessions_and_allows_email_reuse(pool: PgPool) -> TestResult {
-    let _serial = USER_TEST_LOCK.lock().await;
     let (kit, app) = context(pool.clone()).await?;
     let admin = account(
         &kit,
@@ -590,7 +759,6 @@ async fn deleting_user_revokes_sessions_and_allows_email_reuse(pool: PgPool) -> 
 async fn role_demotion_applies_on_the_next_request_without_ending_the_session(
     pool: PgPool,
 ) -> TestResult {
-    let _serial = USER_TEST_LOCK.lock().await;
     let (kit, app) = context(pool.clone()).await?;
     let superadmin = kit
         .create_superadmin("Root Owner", "root-owner@example.test", "Strong@Pass9")
@@ -635,7 +803,6 @@ async fn role_demotion_applies_on_the_next_request_without_ending_the_session(
 async fn role_revoked_while_request_waits_for_the_advisory_lock_is_rechecked(
     pool: PgPool,
 ) -> TestResult {
-    let _serial = USER_TEST_LOCK.lock().await;
     let (kit, app) = context(pool.clone()).await?;
     let admin = account(
         &kit,
@@ -670,7 +837,7 @@ async fn role_revoked_while_request_waits_for_the_advisory_lock_is_rechecked(
         )
         .await
     });
-    wait_for_authorization_lock(&pool).await?;
+    wait_for_authorization_lock_waiters(&pool, 1).await?;
     sqlx::query("UPDATE users SET role_id = $2 WHERE id = $1")
         .bind(admin)
         .bind(USER)
@@ -692,7 +859,6 @@ async fn role_revoked_while_request_waits_for_the_advisory_lock_is_rechecked(
 async fn auth_version_changed_while_request_waits_for_lock_returns_unauthorized(
     pool: PgPool,
 ) -> TestResult {
-    let _serial = USER_TEST_LOCK.lock().await;
     let (kit, app) = context(pool.clone()).await?;
     let admin = account(
         &kit,
@@ -710,9 +876,17 @@ async fn auth_version_changed_while_request_waits_for_lock_returns_unauthorized(
         .await?;
 
     let waiting_app = app.clone();
-    let request =
-        tokio::spawn(async move { call(&waiting_app, Method::GET, USERS, Some(&token), "").await });
-    wait_for_authorization_lock(&pool).await?;
+    let request = tokio::spawn(async move {
+        call(
+            &waiting_app,
+            Method::PUT,
+            &format!("{USERS}/{admin}"),
+            Some(&token),
+            &serde_json::json!({"name": "Version Admin", "role_id": ADMIN}).to_string(),
+        )
+        .await
+    });
+    wait_for_authorization_lock_waiters(&pool, 1).await?;
     sqlx::query("UPDATE users SET auth_version = auth_version + 1 WHERE id = $1")
         .bind(admin)
         .execute(&pool)
@@ -727,7 +901,6 @@ async fn auth_version_changed_while_request_waits_for_lock_returns_unauthorized(
 async fn concurrent_superadmins_cannot_remove_or_demote_each_other_to_zero(
     pool: PgPool,
 ) -> TestResult {
-    let _serial = USER_TEST_LOCK.lock().await;
     let (kit, app) = context(pool.clone()).await?;
     let first = kit
         .create_superadmin("First Root", "first-root@example.test", "Strong@Pass9")
@@ -737,13 +910,15 @@ async fn concurrent_superadmins_cannot_remove_or_demote_each_other_to_zero(
         .await?;
     let first_token = login(&app, "first-root@example.test").await?;
     let second_token = login(&app, "second-root@example.test").await?;
-    let barrier = Arc::new(Barrier::new(2));
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(AUTHORIZATION_LOCK_ID)
+        .execute(&mut *lock)
+        .await?;
     let mut requests = JoinSet::new();
     for (target, token) in [(second, first_token.clone()), (first, second_token.clone())] {
         let app = app.clone();
-        let barrier = Arc::clone(&barrier);
         requests.spawn(async move {
-            barrier.wait().await;
             call(
                 &app,
                 Method::DELETE,
@@ -754,6 +929,8 @@ async fn concurrent_superadmins_cannot_remove_or_demote_each_other_to_zero(
             .await
         });
     }
+    wait_for_authorization_lock_waiters(&pool, 2).await?;
+    lock.commit().await?;
     let mut deleted = 0;
     let mut unauthorized = 0;
     while let Some(result) = requests.join_next().await {
@@ -796,7 +973,11 @@ async fn concurrent_superadmins_cannot_remove_or_demote_each_other_to_zero(
     .await?;
     assert_eq!(added.status, StatusCode::CREATED);
     let third_token = login(&app, "third-root@example.test").await?;
-    let barrier = Arc::new(Barrier::new(2));
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(AUTHORIZATION_LOCK_ID)
+        .execute(&mut *lock)
+        .await?;
     let mut requests = JoinSet::new();
     for (target, token) in [
         (remaining, third_token),
@@ -810,9 +991,7 @@ async fn concurrent_superadmins_cannot_remove_or_demote_each_other_to_zero(
         ),
     ] {
         let app = app.clone();
-        let barrier = Arc::clone(&barrier);
         requests.spawn(async move {
-            barrier.wait().await;
             call(
                 &app,
                 Method::PUT,
@@ -823,6 +1002,8 @@ async fn concurrent_superadmins_cannot_remove_or_demote_each_other_to_zero(
             .await
         });
     }
+    wait_for_authorization_lock_waiters(&pool, 2).await?;
+    lock.commit().await?;
     let mut updated = 0;
     let mut hidden = 0;
     while let Some(result) = requests.join_next().await {

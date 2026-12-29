@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::{PgExecutor, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -26,6 +26,40 @@ pub(crate) struct User {
     pub role: Role,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+}
+
+struct UserRow {
+    id: Uuid,
+    name: String,
+    email: String,
+    role_id: Uuid,
+    role_name: String,
+    role_display_name: String,
+    role_permissions: Option<Vec<String>>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl From<UserRow> for User {
+    fn from(row: UserRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            email: row.email,
+            role: Role {
+                id: row.role_id,
+                name: row.role_name,
+                display_name: row.role_display_name,
+                permissions: row
+                    .role_permissions
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+            },
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
 }
 
 pub(crate) async fn identity(
@@ -83,7 +117,8 @@ pub(crate) async fn role(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Rol
 }
 
 pub(crate) async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<User>, sqlx::Error> {
-    let row = sqlx::query!(
+    let row = sqlx::query_as!(
+        UserRow,
         "SELECT u.id, u.name, u.email, r.id AS role_id, r.name AS role_name,
                 r.display_name AS role_display_name,
                 array_agg(p.resource || ':' || p.action ORDER BY p.resource, p.action)
@@ -100,33 +135,18 @@ pub(crate) async fn get(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<User
     .fetch_optional(db)
     .await?;
 
-    Ok(row.map(|row| User {
-        id: row.id,
-        name: row.name,
-        email: row.email,
-        role: Role {
-            id: row.role_id,
-            name: row.role_name,
-            display_name: row.role_display_name,
-            permissions: row
-                .role_permissions
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-        },
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-    }))
+    Ok(row.map(User::from))
 }
 
 pub(crate) async fn list(
-    db: &mut PgConnection,
+    db: &PgPool,
     request: PageRequest,
     search: Option<&str>,
     include_superadmins: bool,
 ) -> Result<Page<User>, sqlx::Error> {
     let pattern = search.map(contains_pattern);
-    let items = sqlx::query!(
+    let items = sqlx::query_as!(
+        UserRow,
         "SELECT u.id, u.name, u.email, r.id AS role_id, r.name AS role_name,
                 r.display_name AS role_display_name,
                 array_agg(p.resource || ':' || p.action ORDER BY p.resource, p.action)
@@ -148,26 +168,10 @@ pub(crate) async fn list(
         request.limit(),
         request.offset(),
     )
-    .fetch_all(&mut *db)
+    .fetch_all(db)
     .await?
     .into_iter()
-    .map(|row| User {
-        id: row.id,
-        name: row.name,
-        email: row.email,
-        role: Role {
-            id: row.role_id,
-            name: row.role_name,
-            display_name: row.role_display_name,
-            permissions: row
-                .role_permissions
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-        },
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-    })
+    .map(User::from)
     .collect();
     let total = sqlx::query_scalar!(
         "SELECT count(*) AS \"count!\"
@@ -179,7 +183,7 @@ pub(crate) async fn list(
         crate::role::SUPERADMIN,
         pattern,
     )
-    .fetch_one(&mut *db)
+    .fetch_one(db)
     .await?;
 
     Ok(Page {

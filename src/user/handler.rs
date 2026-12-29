@@ -1,6 +1,12 @@
 use std::sync::Arc;
 
-use axum::{Extension, Router, extract::Query, http::StatusCode, response::Response, routing::get};
+use axum::{
+    Extension, Router,
+    extract::Query,
+    http::StatusCode,
+    response::Response,
+    routing::{delete, get, post, put},
+};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -9,9 +15,9 @@ use crate::{
     auth::scope::Scope,
     field::{FieldError, normalize_email, normalize_name},
     http::{
-        error::Error,
+        error::{Error, error_chain},
         extract::{Json, Path},
-        guard::Authenticator,
+        guard::{Authenticator, can},
         response::{paginated, request_id, success, success_empty},
     },
     page::{Page, PageRequest},
@@ -64,8 +70,19 @@ struct UserReply {
 
 pub(crate) fn routes() -> Router {
     Router::new()
-        .route("/users", get(list).post(create))
-        .route("/users/{id}", get(get_user).put(update).delete(delete_user))
+        .route(
+            "/users",
+            get(list)
+                .layer(can("users", "list"))
+                .merge(post(create).layer(can("users", "create"))),
+        )
+        .route(
+            "/users/{id}",
+            get(get_user)
+                .layer(can("users", "view"))
+                .merge(put(update).layer(can("users", "update")))
+                .merge(delete(delete_user).layer(can("users", "delete"))),
+        )
 }
 
 async fn create(
@@ -73,7 +90,6 @@ async fn create(
     scope: Scope,
     Json(input): Json<CreateInput>,
 ) -> Result<Response, Error> {
-    require_scope(&scope, "create")?;
     let name = normalize_name(&input.name).map_err(|error| Error::Invalid(vec![error]))?;
     let email = normalize_email(&input.email).map_err(|error| Error::Invalid(vec![error]))?;
     check("password", &input.password, &name, &email)
@@ -128,16 +144,13 @@ async fn list(
         return Err(Error::Invalid(vec![FieldError::too_long("search", 200)]));
     }
 
-    let (mut transaction, actor) = rule::begin(&auth.pool, &scope).await?;
-    require_identity(&actor, "list")?;
     let page = store::list(
-        &mut transaction,
+        &auth.pool,
         request,
         search.as_deref(),
-        actor.role_id == SUPERADMIN,
+        scope.role_id() == SUPERADMIN,
     )
     .await?;
-    transaction.commit().await?;
     let Page {
         items,
         total,
@@ -162,13 +175,10 @@ async fn get_user(
     scope: Scope,
     Path(user_id): Path<Uuid>,
 ) -> Result<Response, Error> {
-    let (mut transaction, actor) = rule::begin(&auth.pool, &scope).await?;
-    require_identity(&actor, "view")?;
-    let user = store::get(&mut *transaction, user_id)
+    let user = store::get(&auth.pool, user_id)
         .await?
         .ok_or(Error::NotFound("The user does not exist"))?;
-    ensure_manageable(&actor, &user)?;
-    transaction.commit().await?;
+    ensure_visible(scope.role_id(), &user)?;
     Ok(success(StatusCode::OK, reply(user)?))
 }
 
@@ -226,18 +236,16 @@ async fn delete_user(
     }
     transaction.commit().await?;
     tracing::info!(log_id = %request_id(), actor_id = %actor.user_id, target_id = %user_id, "user deleted");
-    if auth.sessions.delete_all(user_id, None).await.is_err() {
-        tracing::warn!(log_id = %request_id(), actor_id = %actor.user_id, target_id = %user_id, "deleted user session revocation failed");
+    if let Err(error) = auth.sessions.delete_all(user_id, None).await {
+        tracing::warn!(
+            log_id = %request_id(),
+            actor_id = %actor.user_id,
+            target_id = %user_id,
+            error = %error_chain(&error),
+            "deleted user session revocation failed"
+        );
     }
     Ok(success_empty())
-}
-
-fn require_scope(scope: &Scope, action: &str) -> Result<(), Error> {
-    if scope.has("users", action) {
-        Ok(())
-    } else {
-        Err(forbidden())
-    }
 }
 
 fn require_identity(actor: &Identity, action: &str) -> Result<(), Error> {
@@ -248,10 +256,15 @@ fn require_identity(actor: &Identity, action: &str) -> Result<(), Error> {
     }
 }
 
-fn ensure_manageable(actor: &Identity, user: &store::User) -> Result<(), Error> {
-    if user.role.id == SUPERADMIN && actor.role_id != SUPERADMIN {
+fn ensure_visible(actor_role_id: Uuid, user: &store::User) -> Result<(), Error> {
+    if user.role.id == SUPERADMIN && actor_role_id != SUPERADMIN {
         return Err(Error::NotFound("The user does not exist"));
     }
+    Ok(())
+}
+
+fn ensure_manageable(actor: &Identity, user: &store::User) -> Result<(), Error> {
+    ensure_visible(actor.role_id, user)?;
     if rule::covers(actor, user.role.id, &user.role.permissions) {
         Ok(())
     } else {
