@@ -102,6 +102,8 @@ name = "authkit-consumer-proof"
 version = "0.1.0"
 dependencies = [
  "authkit",
+ "axum",
+ "redis",
  "sqlx",
 ]
 

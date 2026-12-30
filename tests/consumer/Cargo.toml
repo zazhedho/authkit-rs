@@ -9,4 +9,6 @@ publish = false
 
 [dependencies]
 authkit = { path = "../.." }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+redis = { version = "1.8", default-features = false, features = ["connection-manager", "tokio-comp"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["macros", "postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
