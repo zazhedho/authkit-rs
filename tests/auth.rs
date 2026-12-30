@@ -866,6 +866,31 @@ async fn blocked_login_pair_is_limited_before_database_access(pool: PgPool) -> T
 }
 
 #[sqlx::test(migrations = false)]
+async fn oversized_login_password_is_invalid_credentials_and_counts_as_failed(
+    pool: PgPool,
+) -> TestResult {
+    authkit::migrate(&pool).await?;
+    let mut config = common::config();
+    config.limits.pair_failures = 1;
+    let kit = Kit::new(config, pool.clone(), common::redis().await?, None)?;
+    let email = "oversized-login@example.test";
+    common::create_user(&kit, &pool, "Oversized Login", email, "Strong@Pass9", USER).await?;
+    let app = Router::new().nest("/api", kit.routes()).layer(kit.layer());
+    let address = common::address([192, 0, 2, 141]);
+    let body = json!({"email": email, "password": "x".repeat(73)}).to_string();
+
+    let reply = send(&app, Method::POST, "/api/auth/login", None, &body, address).await?;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.body["message"], "Invalid email or password");
+    assert_eq!(reply.body["error"][0]["code"], "invalid_credentials");
+
+    let body = json!({"email": email, "password": "Strong@Pass9"}).to_string();
+    let reply = send(&app, Method::POST, "/api/auth/login", None, &body, address).await?;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
 async fn login_refresh_and_password_share_the_auth_minute_limit(pool: PgPool) -> TestResult {
     authkit::migrate(&pool).await?;
     let mut config = common::config();

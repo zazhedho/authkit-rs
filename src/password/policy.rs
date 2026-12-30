@@ -1,7 +1,7 @@
 use crate::field::FieldError;
 use unicode_casefold::UnicodeCaseFold;
 
-const MAX_PASSWORD_BYTES: usize = 72;
+pub(crate) const MAX_PASSWORD_BYTES: usize = 72;
 const MIN_PASSWORD_CHARS: usize = 8;
 const MAX_PASSWORD_CHARS: usize = 64;
 const MAX_REPEATED_DIGITS: usize = 2;

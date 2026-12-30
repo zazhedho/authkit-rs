@@ -44,6 +44,11 @@ impl SmtpMailer {
         {
             return Err(MailError::new("invalid SMTP configuration"));
         }
+        if matches!(options.tls, SmtpTls::None) && !is_loopback(&options.host) {
+            tracing::warn!(
+                "Plaintext SMTP can expose OTP codes and password reset links on the network"
+            );
+        }
         let credentials = match (options.username, options.password) {
             (Some(username), Some(password)) => {
                 if matches!(options.tls, SmtpTls::None) && !is_loopback(&options.host) {

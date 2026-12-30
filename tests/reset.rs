@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use authkit::{Kit, MailError, Mailer, Registration, role::USER};
+use authkit::{Kit, MailError, Mailer, Registration, SmtpMailer, SmtpOptions, SmtpTls, role::USER};
 use axum::{
     Router,
     http::{Method, StatusCode},
@@ -21,6 +21,49 @@ use tokio::{
 };
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
+
+#[tokio::test]
+async fn remote_plaintext_smtp_warns_and_loopback_stays_quiet() -> TestResult {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = EventCapture(Arc::clone(&events));
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(
+            SmtpMailer::new(SmtpOptions {
+                host: "smtp.example.test".to_owned(),
+                port: 25,
+                username: None,
+                password: None,
+                from: "Authkit <no-reply@example.test>".to_owned(),
+                tls: SmtpTls::None,
+                app_name: "Authkit".to_owned(),
+            })
+            .is_ok()
+        );
+        assert!(
+            SmtpMailer::new(SmtpOptions {
+                host: "127.0.0.1".to_owned(),
+                port: 25,
+                username: None,
+                password: None,
+                from: "Authkit <no-reply@example.test>".to_owned(),
+                tls: SmtpTls::None,
+                app_name: "Authkit".to_owned(),
+            })
+            .is_ok()
+        );
+    });
+    let events = events
+        .lock()
+        .map_err(|_| std::io::Error::other("log capture lock was poisoned"))?;
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0].contains(
+            "Plaintext SMTP can expose OTP codes and password reset links on the network"
+        )
+    );
+    assert!(!events[0].contains("smtp.example.test"));
+    Ok(())
+}
 
 #[derive(Clone)]
 struct EventCapture(Arc<Mutex<Vec<String>>>);

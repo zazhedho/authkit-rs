@@ -10,10 +10,36 @@ use uuid::Uuid;
 use crate::{auth::token::RefreshToken, config::Config, http::error::Error};
 
 const MAX_USER_AGENT_CHARS: usize = 256;
+const MAX_SESSIONS_PER_USER: usize = 100;
 const CREATE_ATTEMPTS: usize = 3;
 
 const CREATE_SESSION: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+local maximum = tonumber(ARGV[10])
+if redis.call('SCARD', KEYS[2]) >= maximum then
+  local members = redis.call('SMEMBERS', KEYS[2])
+  local active = {}
+  for _, sid in ipairs(members) do
+    local key = ARGV[9] .. sid
+    local owner = redis.call('HGET', key, 'user_id')
+    if owner ~= ARGV[1] then
+      redis.call('SREM', KEYS[2], sid)
+    else
+      local login_at = tonumber(redis.call('HGET', key, 'login_at')) or 0
+      table.insert(active, {sid, login_at})
+    end
+  end
+  if #active >= maximum then
+    table.sort(active, function(left, right)
+      if left[2] == right[2] then return left[1] < right[1] end
+      return left[2] < right[2]
+    end)
+    for index = 1, #active - maximum + 1 do
+      redis.call('DEL', ARGV[9] .. active[index][1])
+      redis.call('SREM', KEYS[2], active[index][1])
+    end
+  end
+end
 redis.call('HSET', KEYS[1],
   'user_id', ARGV[1],
   'ver', ARGV[2],
@@ -23,7 +49,7 @@ redis.call('HSET', KEYS[1],
   'login_at', ARGV[6],
   'last_activity', ARGV[6])
 redis.call('PEXPIRE', KEYS[1], math.min(tonumber(ARGV[7]), tonumber(ARGV[8])))
-redis.call('SADD', KEYS[2], ARGV[9])
+redis.call('SADD', KEYS[2], ARGV[11])
 redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[8]))
 return 1
 "#;
@@ -168,6 +194,8 @@ impl Sessions {
                 .arg(now)
                 .arg(refresh_ttl)
                 .arg(session_max_ttl)
+                .arg(format!("{}:auth:session:", self.app_name))
+                .arg(MAX_SESSIONS_PER_USER)
                 .arg(sid.to_string())
                 .invoke_async(&mut connection)
                 .await?;
@@ -430,7 +458,10 @@ mod tests {
 
     use crate::config::Config;
 
-    use super::{ClientInfo, Rotation, Sessions, session_key, user_sessions_key};
+    use super::{
+        ClientInfo, MAX_SESSIONS_PER_USER, Rotation, Sessions, session_key, user_sessions_key,
+    };
+    use tokio::task::JoinSet;
 
     static NEXT_APP: AtomicU64 = AtomicU64::new(1);
 
@@ -556,6 +587,111 @@ mod tests {
             assert_eq!(stored_hash.len(), 64);
             assert!(!stored_hash.contains(&refresh.to_string()));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_prunes_stale_and_foreign_members_without_deleting_foreign_sessions()
+    -> TestResult {
+        let context = context().await?;
+        let user = Uuid::from_u128(10_001);
+        let other_user = Uuid::from_u128(10_002);
+        let (existing_sid, _) = context
+            .sessions
+            .create(user, 1, &client_info("existing"))
+            .await?;
+        let (other_sid, _) = context
+            .sessions
+            .create(other_user, 1, &client_info("other"))
+            .await?;
+        let set_key = user_sessions_key(&context.app_name, user);
+        let mut stale_members = (10_100..10_200)
+            .map(Uuid::from_u128)
+            .map(|sid| sid.to_string())
+            .collect::<Vec<_>>();
+        stale_members.push(other_sid.to_string());
+        let mut redis = context.redis.clone();
+        let _: i64 = redis::cmd("SADD")
+            .arg(&set_key)
+            .arg(existing_sid.to_string())
+            .arg(stale_members)
+            .query_async(&mut redis)
+            .await?;
+
+        let (new_sid, _) = context
+            .sessions
+            .create(user, 1, &client_info("new"))
+            .await?;
+        let members: Vec<String> = redis::cmd("SMEMBERS")
+            .arg(&set_key)
+            .query_async(&mut redis)
+            .await?;
+        assert_eq!(members.len(), 2);
+        assert!(members.contains(&existing_sid.to_string()));
+        assert!(members.contains(&new_sid.to_string()));
+        assert!(context.sessions.get(existing_sid).await?.is_some());
+        assert!(context.sessions.get(other_sid).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_101st_session_ends_only_the_oldest_session() -> TestResult {
+        let context = context().await?;
+        let user = Uuid::from_u128(10_003);
+        let mut redis = context.redis.clone();
+        let mut ids = Vec::with_capacity(MAX_SESSIONS_PER_USER);
+        for login_at in 1_i64..=MAX_SESSIONS_PER_USER as i64 {
+            let (sid, _) = context
+                .sessions
+                .create(user, 1, &client_info("session"))
+                .await?;
+            let _: i64 = redis::cmd("HSET")
+                .arg(session_key(&context.app_name, sid))
+                .arg("login_at")
+                .arg(login_at)
+                .query_async(&mut redis)
+                .await?;
+            ids.push(sid);
+        }
+
+        let (new_sid, _) = context
+            .sessions
+            .create(user, 1, &client_info("new"))
+            .await?;
+        assert!(context.sessions.get(ids[0]).await?.is_none());
+        for sid in ids.iter().skip(1) {
+            assert!(context.sessions.get(*sid).await?.is_some());
+        }
+        assert!(context.sessions.get(new_sid).await?.is_some());
+        assert_eq!(
+            context.sessions.list(user).await?.len(),
+            MAX_SESSIONS_PER_USER
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_creates_at_the_limit_never_leave_more_than_one_hundred_sessions() -> TestResult
+    {
+        let context = context().await?;
+        let user = Uuid::from_u128(10_004);
+        for _ in 0..MAX_SESSIONS_PER_USER - 1 {
+            context
+                .sessions
+                .create(user, 1, &client_info("session"))
+                .await?;
+        }
+
+        let mut creates = JoinSet::new();
+        for _ in 0..8 {
+            let sessions = context.sessions.clone();
+            creates.spawn(async move { sessions.create(user, 1, &client_info("parallel")).await });
+        }
+        while let Some(result) = creates.join_next().await {
+            result??;
+        }
+
+        assert!(context.sessions.list(user).await?.len() <= MAX_SESSIONS_PER_USER);
         Ok(())
     }
 

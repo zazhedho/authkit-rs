@@ -140,6 +140,8 @@ connection manager, and optional mailer to `Kit::new`.
 
 `Kit::new` rejects a blank app name, short JWT secret, invalid reset URL, missing mailer for `OpenWithOtp`, or a
 mailer without a reset URL. `password_reset_url` must be an absolute HTTP or HTTPS URL without a fragment.
+`Registration::Open` lets anyone register an address they do not own and reveals which addresses are taken, so prefer
+`OpenWithOtp`.
 
 Redis is required for sessions, rate limits, OTP, and reset tokens. Use the newest stable server: authkit is tested with
 Redis 8 and PostgreSQL 19, and cannot work with Redis older than 6.2. Set its `maxmemory-policy` to `noeviction`; evicted
@@ -149,6 +151,10 @@ protected routes return 503. Authenticated requests check both Redis and Postgre
 Access tokens are checked against the current Redis session, PostgreSQL user, and auth version on every protected
 request. Password or session changes revoke them immediately. Run only one refresh request at a time: reusing a refresh
 token ends that session.
+Authkit keeps up to 100 active sessions per user. Creating another ends the session with the earliest login time.
+
+Password hashing uses a bounded number of workers. Requests that do not get a hashing permit within 5 seconds receive
+the standard 503 service-unavailable response.
 
 `TRUSTED_PROXIES` is not read by the library. Parse your proxy CIDRs into `config.trusted_proxies`. Leave the list empty
 when requests connect directly. Behind an untrusted proxy, all clients share the proxy's IP for rate limits.
@@ -244,7 +250,8 @@ new permission definitions come from migrations.
 ## Email
 
 `Mailer` has `send_otp` and `send_password_reset`. `SmtpMailer` is the built-in implementation and supports STARTTLS,
-TLS, or plaintext. Use STARTTLS or TLS outside a loopback test setup. A custom implementation can forward to the
+TLS, or plaintext. Plaintext SMTP exposes OTP codes and password reset links to anyone who can read network traffic;
+use it only inside a private network. Use STARTTLS or TLS for remote SMTP. A custom implementation can forward to the
 provider already used by the host:
 
 ```rust

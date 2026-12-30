@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use argon2::Argon2;
 use argon2::password_hash::{
@@ -6,7 +7,10 @@ use argon2::password_hash::{
 };
 use tokio::sync::Semaphore;
 
+use super::policy::MAX_PASSWORD_BYTES;
 use crate::http::error::Error;
+
+const PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DUMMY_PASSWORD: &[u8] = b"authkit dummy password";
 const DUMMY_SALT: &[u8] = b"authkit-dummy-salt";
@@ -41,6 +45,9 @@ impl Hasher {
     }
 
     pub async fn verify(&self, password: String, hash: Option<String>) -> Result<bool, Error> {
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Ok(false);
+        }
         let user_exists = hash.is_some();
         let hash = hash.unwrap_or_else(|| self.dummy_hash.to_string());
         run_limited(Arc::clone(&self.semaphore), move || {
@@ -61,9 +68,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, Error> + Send + 'static,
 {
-    let permit = semaphore
-        .acquire_owned()
+    let permit = tokio::time::timeout(PERMIT_WAIT_TIMEOUT, semaphore.acquire_owned())
         .await
+        .map_err(|_| {
+            Error::Unavailable(Box::new(std::io::Error::other(
+                "timed out waiting for password hashing capacity",
+            )))
+        })?
         .map_err(|_| internal_error("password hashing semaphore is closed"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -81,9 +92,15 @@ fn internal_error(message: &'static str) -> Error {
 mod tests {
     use super::{DUMMY_HASH_FALLBACK, Hasher, run_limited};
     use argon2::password_hash::phc::PasswordHash;
+    use axum::{
+        http::{StatusCode, header::RETRY_AFTER},
+        response::IntoResponse,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    use crate::password::policy::MAX_PASSWORD_BYTES;
 
     #[test]
     fn dummy_hash_fallback_is_parseable() {
@@ -134,6 +151,47 @@ mod tests {
         let missing_elapsed = missing_start.elapsed();
         assert!(matches!(missing, Ok(false)));
         assert!(missing_elapsed >= known_elapsed / 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_password_returns_false_without_waiting_for_a_permit() {
+        let hasher = Hasher::new(1);
+        let Ok(_permit) = hasher.semaphore.clone().acquire_owned().await else {
+            return;
+        };
+        let password = "x".repeat(MAX_PASSWORD_BYTES + 1);
+
+        for hash in [None, Some("not-a-hash".to_owned())] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                hasher.verify(password.clone(), hash),
+            )
+            .await;
+            assert!(matches!(result, Ok(Ok(false))));
+        }
+        assert_eq!(hasher.semaphore.available_permits(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_hash_permit_returns_service_unavailable_after_five_seconds() {
+        let hasher = Hasher::new(1);
+        let Ok(_permit) = hasher.semaphore.clone().acquire_owned().await else {
+            return;
+        };
+        let waiting_hasher = hasher.clone();
+        let waiting =
+            tokio::spawn(async move { waiting_hasher.verify("password".to_owned(), None).await });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let result = tokio::time::timeout(Duration::from_millis(1), waiting).await;
+        assert!(matches!(&result, Ok(Ok(Err(_)))));
+        let Ok(Ok(Err(error))) = result else {
+            return;
+        };
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(RETRY_AFTER));
     }
 
     #[tokio::test]
