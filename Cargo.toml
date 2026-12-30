@@ -17,12 +17,12 @@ base64 = "0.23"
 getrandom = "0.4"
 hmac = "0.13"
 ipnet = "2"
-lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "ring", "webpki-roots", "smtp-transport", "builder", "pool"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "smtp-transport", "builder", "pool"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 redis = { version = "1.8", default-features = false, features = ["connection-manager", "script", "tokio-comp"] }
 serde = { version = "1", default-features = false, features = ["derive"] }
 sha2 = "0.11"
-sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "sqlx-toml", "time", "tls-rustls-ring-webpki", "uuid"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "sqlx-toml", "time", "tls-rustls-aws-lc-rs", "uuid"] }
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }
 tower = { version = "0.5", features = ["util"] }

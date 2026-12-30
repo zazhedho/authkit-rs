@@ -13,7 +13,7 @@ Use SQLx 0.9, Redis 1.x, and axum 0.8. Their pool, connection-manager, and route
 authkit = { git = "https://github.com/zazhedho/authkit-rs", tag = "v0.1.0-rc.1" }
 axum = { version = "0.8", features = ["http1", "json", "tokio"] }
 redis = { version = "1", default-features = false, features = ["connection-manager", "tokio-comp"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 ```
 
