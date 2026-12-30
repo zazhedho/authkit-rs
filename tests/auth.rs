@@ -879,6 +879,8 @@ async fn oversized_login_password_is_invalid_credentials_and_counts_as_failed(
     let address = common::address([192, 0, 2, 141]);
     let body = json!({"email": email, "password": "x".repeat(73)}).to_string();
 
+    // With no database left, only an answer that never looks up the account can be 401.
+    pool.close().await;
     let reply = send(&app, Method::POST, "/api/auth/login", None, &body, address).await?;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     assert_eq!(reply.body["message"], "Invalid email or password");

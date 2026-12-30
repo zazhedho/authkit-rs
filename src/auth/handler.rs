@@ -22,7 +22,7 @@ use crate::{
         response::{request_id, success, success_empty},
     },
     limit::login_pair,
-    password::policy::check,
+    password::policy::{MAX_PASSWORD_BYTES, check},
     session::store::{ClientInfo, RefreshCheck, Rotation},
     user::{Identity, store as user_store},
 };
@@ -131,6 +131,11 @@ async fn login(
     let email = normalize_email(&input.email).map_err(|error| Error::Invalid(vec![error]))?;
     let pair = login_pair(ip, &email);
     auth.limiter.reserve(&pair, Some(&email)).await?;
+    // No stored password is this long; answering before the lookup shows nothing about the account.
+    if input.password.len() > MAX_PASSWORD_BYTES {
+        log_login_failure(None);
+        return Err(Error::InvalidCredentials);
+    }
     let credentials = user_store::credentials(&auth.pool, &email).await?;
     let valid = auth
         .hasher
