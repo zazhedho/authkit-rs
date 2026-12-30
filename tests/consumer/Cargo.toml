@@ -1,0 +1,14 @@
+[package]
+name = "authkit-consumer-proof"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace]
+
+[dependencies]
+authkit = { path = "../.." }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+redis = { version = "1.8", default-features = false, features = ["connection-manager", "tokio-comp"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }

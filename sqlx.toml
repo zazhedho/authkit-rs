@@ -1,0 +1,5 @@
+[common]
+database-url-var = "AUTHKIT_DATABASE_URL"
+
+[migrate]
+table-name = "_authkit_migrations"
