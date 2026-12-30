@@ -9,7 +9,7 @@ lint:
 	SQLX_OFFLINE=true cargo clippy --all-targets --all-features -- -D warnings
 
 test: services-up
-	AUTHKIT_DATABASE_URL=$(DEV_DATABASE_URL) AUTHKIT_TEST_REDIS_URL=$(DEV_REDIS_URL) DATABASE_URL=$(DEV_DATABASE_URL) cargo test --all-features
+	SQLX_OFFLINE=true AUTHKIT_DATABASE_URL=$(DEV_DATABASE_URL) AUTHKIT_TEST_REDIS_URL=$(DEV_REDIS_URL) DATABASE_URL=$(DEV_DATABASE_URL) cargo test --all-features
 
 services-up:
 	docker compose up -d --wait
