@@ -141,7 +141,8 @@ connection manager, and optional mailer to `Kit::new`.
 `Kit::new` rejects a blank app name, short JWT secret, invalid reset URL, missing mailer for `OpenWithOtp`, or a
 mailer without a reset URL. `password_reset_url` must be an absolute HTTP or HTTPS URL without a fragment.
 
-Redis is required for sessions, rate limits, OTP, and reset tokens. Set its `maxmemory-policy` to `noeviction`; evicted
+Redis is required for sessions, rate limits, OTP, and reset tokens. Use the newest stable server: authkit is tested with
+Redis 8 and PostgreSQL 19, and cannot work with Redis older than 6.2. Set its `maxmemory-policy` to `noeviction`; evicted
 keys can invalidate sessions and rate-limit state. Use `kit.ping()` from the host readiness check. If Redis goes down,
 protected routes return 503. Authenticated requests check both Redis and PostgreSQL; a database failure returns 500.
 
