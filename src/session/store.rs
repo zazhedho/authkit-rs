@@ -1038,7 +1038,7 @@ mod tests {
             .query_async(&mut redis)
             .await?;
         assert_eq!(expire, 1);
-        std::thread::sleep(Duration::from_millis(60));
+        tokio::time::sleep(Duration::from_millis(60)).await;
         let exists: i64 = redis::cmd("EXISTS")
             .arg(&key)
             .query_async(&mut redis)

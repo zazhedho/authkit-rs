@@ -110,7 +110,7 @@ mod tests {
     #[tokio::test]
     async fn hashes_with_argon2id_and_verifies_passwords() {
         let hasher = Hasher::new(1);
-        let password = "correct horse battery staple".to_owned();
+        let password = uuid::Uuid::new_v4().to_string();
         let first = hasher.hash(password.clone()).await;
         assert!(first.is_ok());
         let Ok(first) = first else { return };
