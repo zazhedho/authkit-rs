@@ -67,6 +67,8 @@ async fn public_api_is_available_with_stable_types() -> Result<(), Box<dyn Error
     let _: &String = &config.jwt_secret;
     let _: &Registration = &config.registration;
     let _: &Option<String> = &config.password_reset_url;
+    let _: &Option<String> = &config.web_origin;
+    assert!(config.web_origin.is_none());
     let _: &Vec<IpNet> = &config.trusted_proxies;
     let _: &Duration = &config.access_ttl;
     let _: &Duration = &config.refresh_ttl;
@@ -89,12 +91,13 @@ async fn public_api_is_available_with_stable_types() -> Result<(), Box<dyn Error
     let _: Uuid = authkit::role::ADMIN;
     let _: Uuid = authkit::role::USER;
 
-    let _: [SetupError; 5] = [
+    let _: [SetupError; 6] = [
         SetupError::ShortSecret,
         SetupError::MissingAppName,
         SetupError::OtpNeedsMailer,
         SetupError::MailerNeedsResetUrl,
         SetupError::InvalidResetUrl,
+        SetupError::InvalidWebOrigin,
     ];
     let _: [AccountError; 6] = [
         AccountError::Invalid(String::new()),

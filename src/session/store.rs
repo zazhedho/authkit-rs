@@ -202,7 +202,6 @@ impl Sessions {
             .await
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
     pub(crate) async fn create_web(
         &self,
         user: Uuid,
@@ -326,7 +325,6 @@ impl Sessions {
         }))
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
     pub(crate) async fn get_web(&self, token: &RefreshToken) -> Result<Option<Session>, Error> {
         Ok(self
             .get(token.sid)
@@ -390,7 +388,6 @@ impl Sessions {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
     pub(crate) async fn touch_web(&self, session: &Session) -> Result<(), Error> {
         let mut connection = self.redis.clone();
         let status: i64 = Script::new(TOUCH_WEB_SESSION)

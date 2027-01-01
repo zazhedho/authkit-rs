@@ -1,0 +1,537 @@
+mod common;
+
+use authkit::{Config, Kit, role::USER};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{
+        Method, Request, StatusCode,
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HeaderName, ORIGIN, SET_COOKIE,
+            WWW_AUTHENTICATE,
+        },
+    },
+};
+use common::{Reply, TestResult};
+use serde_json::json;
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+type TestError = Box<dyn std::error::Error + Send + Sync>;
+
+const ORIGIN_URL: &str = "https://keelwatch.imyourz.com";
+const WRONG_ORIGIN: &str = "https://other.imyourz.com";
+const EMAIL: &str = "browser@example.test";
+const PASSWORD: &str = "Strong@Pass9";
+const NEW_PASSWORD: &str = "Better@Pass8";
+const BASE_LOGIN: &str = "/auth/login";
+const WEB_LOGIN: &str = "/auth/web/login";
+const PROFILE: &str = "/auth/me";
+const LOGOUT: &str = "/auth/logout";
+const CHANGE_PASSWORD: &str = "/auth/password";
+
+fn web_config() -> Config {
+    let mut config = common::config();
+    config.web_origin = Some(ORIGIN_URL.to_owned());
+    config
+}
+
+fn app(kit: &Kit) -> Router {
+    kit.routes().layer(kit.layer())
+}
+
+async fn setup(pool: &PgPool, config: Config) -> Result<Kit, TestError> {
+    authkit::migrate(pool).await?;
+    let kit = Kit::new(config, pool.clone(), common::redis().await?, None)?;
+    common::account(&kit, pool, "Browser Owner", EMAIL, USER).await?;
+    Ok(kit)
+}
+
+async fn send(
+    app: &Router,
+    method: Method,
+    path: &str,
+    headers: &[(HeaderName, &str)],
+    body: &str,
+) -> Result<Reply, TestError> {
+    let mut request = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(name, *value);
+    }
+    let mut request = request
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_owned()))?;
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(common::address([192, 0, 2, 73])));
+    let response = app.clone().oneshot(request).await?;
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(body, usize::MAX).await?;
+    Ok(Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body: serde_json::from_slice(&body).unwrap_or_default(),
+    })
+}
+
+async fn login(
+    app: &Router,
+    path: &str,
+    origin: Option<&str>,
+    email: &str,
+    password: &str,
+) -> Result<Reply, TestError> {
+    let headers: Vec<_> = origin.into_iter().map(|origin| (ORIGIN, origin)).collect();
+    let body = json!({"email": email, "password": password}).to_string();
+    send(app, Method::POST, path, &headers, &body).await
+}
+
+async fn web_login(app: &Router, password: &str) -> Result<String, TestError> {
+    cookie_from(&login(app, WEB_LOGIN, Some(ORIGIN_URL), EMAIL, password).await?)
+}
+
+async fn bearer_login(app: &Router) -> Result<String, TestError> {
+    let reply = login(app, BASE_LOGIN, None, EMAIL, PASSWORD).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    authorization_from(&reply)
+}
+
+fn authorization_from(reply: &Reply) -> Result<String, TestError> {
+    let token = reply.body["data"]["access_token"]
+        .as_str()
+        .ok_or("missing access token")?;
+    Ok(format!("Bearer {token}"))
+}
+
+fn cookie_from(reply: &Reply) -> Result<String, TestError> {
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers.get_all(SET_COOKIE).iter().count(), 1);
+    assert_eq!(reply.headers[CACHE_CONTROL], "no-store");
+    assert!(reply.body.get("data").is_none());
+    let body = reply.body.to_string();
+    assert!(!body.contains("access_token"));
+    assert!(!body.contains("refresh_token"));
+    let cookie = reply.headers[SET_COOKIE].to_str()?;
+    let (pair, attrs) = cookie.split_once("; ").ok_or("cookie lacks attributes")?;
+    let secret = pair
+        .strip_prefix("__Host-authkit=")
+        .ok_or("unexpected cookie name")?;
+    assert!(!secret.is_empty());
+    assert!(!body.contains(secret));
+    for attr in [
+        "Path=/",
+        "Max-Age=2592000",
+        "HttpOnly",
+        "SameSite=Strict",
+        "Secure",
+    ] {
+        assert!(
+            attrs.split("; ").any(|value| value == attr),
+            "missing {attr}"
+        );
+    }
+    assert!(!attrs.to_ascii_lowercase().contains("domain"));
+    Ok(pair.to_owned())
+}
+
+fn assert_unauthorized(reply: Reply) {
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.headers[WWW_AUTHENTICATE], "Bearer");
+    assert_eq!(reply.body["error"][0]["code"], "unauthorized");
+    assert!(!reply.headers.contains_key(SET_COOKIE));
+}
+
+async fn profile(app: &Router, cookie: &str) -> Result<Reply, TestError> {
+    send(app, Method::GET, PROFILE, &[(COOKIE, cookie)], "").await
+}
+
+fn password_change(password: &str, new_password: &str) -> String {
+    json!({"current_password": password, "new_password": new_password}).to_string()
+}
+
+#[sqlx::test(migrations = false)]
+async fn web_login_sets_a_cookie_and_returns_no_token(pool: PgPool) -> TestResult {
+    let app = app(&setup(&pool, web_config()).await?);
+    let cookie = web_login(&app, PASSWORD).await?;
+    let reply = profile(&app, &cookie).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body["data"]["email"], EMAIL);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn web_login_needs_the_exact_origin(pool: PgPool) -> TestResult {
+    let mut config = web_config();
+    config.limits.auth_per_minute = 5;
+    let app = app(&setup(&pool, config).await?);
+    for origin in [None, Some(WRONG_ORIGIN)].into_iter().cycle().take(6) {
+        let reply = login(&app, WEB_LOGIN, origin, EMAIL, "wrong").await?;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
+        assert_eq!(reply.body["error"][0]["code"], "forbidden");
+        assert!(!reply.headers.contains_key(SET_COOKIE));
+    }
+    for _ in 0..4 {
+        let reply = login(&app, WEB_LOGIN, Some(ORIGIN_URL), EMAIL, "wrong").await?;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.body["error"][0]["code"], "invalid_credentials");
+    }
+    web_login(&app, PASSWORD).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn web_login_is_absent_without_web_origin(pool: PgPool) -> TestResult {
+    let app = app(&setup(&pool, common::config()).await?);
+    let reply = login(&app, WEB_LOGIN, Some(ORIGIN_URL), EMAIL, PASSWORD).await?;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_unauthorized(profile(
+        &app,
+        "__Host-authkit=00000000-0000-0000-0000-000000000001.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ).await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn web_login_shares_the_login_limits(pool: PgPool) -> TestResult {
+    let mut config = web_config();
+    config.limits.auth_per_minute = 7;
+    let app = app(&setup(&pool, config).await?);
+    for path in [BASE_LOGIN, WEB_LOGIN, BASE_LOGIN, WEB_LOGIN, BASE_LOGIN] {
+        let reply = login(&app, path, Some(ORIGIN_URL), EMAIL, "wrong").await?;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.body["error"][0]["code"], "invalid_credentials");
+    }
+    for path in [BASE_LOGIN, WEB_LOGIN] {
+        let reply = login(&app, path, Some(ORIGIN_URL), EMAIL, PASSWORD).await?;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let reply = login(
+        &app,
+        WEB_LOGIN,
+        Some(ORIGIN_URL),
+        "different@example.test",
+        PASSWORD,
+    )
+    .await?;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    let reply = login(&app, BASE_LOGIN, None, "different@example.test", PASSWORD).await?;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn cookie_writes_need_the_origin_and_reads_do_not(pool: PgPool) -> TestResult {
+    let app = app(&setup(&pool, web_config()).await?);
+    let cookie = web_login(&app, PASSWORD).await?;
+    assert_eq!(profile(&app, &cookie).await?.status, StatusCode::OK);
+    assert_eq!(
+        send(&app, Method::HEAD, PROFILE, &[(COOKIE, &cookie)], "")
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    let body = r#"{"name":"Browser Renamed"}"#;
+    for headers in [
+        vec![(COOKIE, cookie.as_str())],
+        vec![(COOKIE, &cookie), (ORIGIN, WRONG_ORIGIN)],
+        vec![
+            (COOKIE, &cookie),
+            (ORIGIN, ORIGIN_URL),
+            (ORIGIN, ORIGIN_URL),
+        ],
+    ] {
+        let reply = send(&app, Method::PUT, PROFILE, &headers, body).await?;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
+        assert_eq!(reply.body["error"][0]["code"], "forbidden");
+    }
+    assert_eq!(
+        profile(&app, &cookie).await?.body["data"]["name"],
+        "Browser Owner"
+    );
+    let reply = send(
+        &app,
+        Method::PUT,
+        PROFILE,
+        &[(COOKIE, &cookie), (ORIGIN, ORIGIN_URL)],
+        body,
+    )
+    .await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body["data"]["name"], "Browser Renamed");
+    let invalid = send(
+        &app,
+        Method::PUT,
+        PROFILE,
+        &[(COOKIE, "__Host-authkit=malformed")],
+        body,
+    )
+    .await?;
+    assert_unauthorized(invalid);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn authorization_header_wins_over_the_cookie(pool: PgPool) -> TestResult {
+    let kit = setup(&pool, web_config()).await?;
+    let other_email = "other@example.test";
+    common::account(&kit, &pool, "Other Owner", other_email, USER).await?;
+    let app = app(&kit);
+    let cookie = web_login(&app, PASSWORD).await?;
+    for header in ["", "Basic abc", "Bearer malformed"] {
+        assert_unauthorized(
+            send(
+                &app,
+                Method::GET,
+                PROFILE,
+                &[(COOKIE, &cookie), (AUTHORIZATION, header)],
+                "",
+            )
+            .await?,
+        );
+    }
+    let reply = login(&app, BASE_LOGIN, None, other_email, PASSWORD).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    let bearer = authorization_from(&reply)?;
+    let headers = [(COOKIE, cookie.as_str()), (AUTHORIZATION, bearer.as_str())];
+    let reply = send(&app, Method::GET, PROFILE, &headers, "").await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body["data"]["email"], other_email);
+    let reply = send(&app, Method::POST, LOGOUT, &headers, "").await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(!reply.headers.contains_key(SET_COOKIE));
+    assert_eq!(profile(&app, &cookie).await?.status, StatusCode::OK);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn cookie_logout_ends_the_session_and_clears_the_cookie(pool: PgPool) -> TestResult {
+    let app = app(&setup(&pool, web_config()).await?);
+    let cookie = web_login(&app, PASSWORD).await?;
+    let headers = [(COOKIE, cookie.as_str()), (ORIGIN, ORIGIN_URL)];
+    let reply = send(&app, Method::POST, LOGOUT, &headers, "").await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers.get_all(SET_COOKIE).iter().count(), 1);
+    assert_eq!(reply.headers[CACHE_CONTROL], "no-store");
+    assert_eq!(
+        reply.headers[SET_COOKIE],
+        "__Host-authkit=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
+    );
+    assert_unauthorized(profile(&app, &cookie).await?);
+    assert_unauthorized(send(&app, Method::POST, LOGOUT, &headers, "").await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn cookie_password_change_renews_the_cookie(pool: PgPool) -> TestResult {
+    let app = app(&setup(&pool, web_config()).await?);
+    let cookie = web_login(&app, PASSWORD).await?;
+    let bearer = bearer_login(&app).await?;
+    let headers = [(COOKIE, cookie.as_str()), (ORIGIN, ORIGIN_URL)];
+    let reply = send(
+        &app,
+        Method::PUT,
+        CHANGE_PASSWORD,
+        &headers,
+        &password_change(PASSWORD, NEW_PASSWORD),
+    )
+    .await?;
+    let renewed = cookie_from(&reply)?;
+    assert_unauthorized(profile(&app, &cookie).await?);
+    assert_eq!(profile(&app, &renewed).await?.status, StatusCode::OK);
+    assert_unauthorized(send(&app, Method::GET, PROFILE, &[(AUTHORIZATION, &bearer)], "").await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn token_password_change_is_unchanged(pool: PgPool) -> TestResult {
+    let app = app(&setup(&pool, web_config()).await?);
+    let bearer = bearer_login(&app).await?;
+    let reply = send(
+        &app,
+        Method::PUT,
+        CHANGE_PASSWORD,
+        &[(AUTHORIZATION, &bearer)],
+        &password_change(PASSWORD, NEW_PASSWORD),
+    )
+    .await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(!reply.headers.contains_key(SET_COOKIE));
+    assert!(reply.body["data"]["refresh_token"].is_string());
+    let renewed = authorization_from(&reply)?;
+    assert_eq!(
+        send(&app, Method::GET, PROFILE, &[(AUTHORIZATION, &renewed)], "")
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn web_sessions_are_listed_and_revoked_like_others(pool: PgPool) -> TestResult {
+    authkit::migrate(&pool).await?;
+    let mut config = web_config();
+    config.password_reset_url = Some("https://keelwatch.imyourz.com/reset".to_owned());
+    let (mailer, mut mail) = common::recording_mailer(false);
+    let kit = Kit::new(config, pool.clone(), common::redis().await?, Some(mailer))?;
+    common::account(&kit, &pool, "Browser Owner", EMAIL, USER).await?;
+    let app = app(&kit);
+    let cookie = web_login(&app, PASSWORD).await?;
+    let bearer = bearer_login(&app).await?;
+    let list = send(
+        &app,
+        Method::GET,
+        "/auth/sessions",
+        &[(COOKIE, &cookie)],
+        "",
+    )
+    .await?;
+    assert_eq!(list.status, StatusCode::OK);
+    let sessions = list.body["data"].as_array().ok_or("sessions missing")?;
+    assert_eq!(sessions.len(), 2);
+    let current = sessions
+        .iter()
+        .find(|session| session["current"] == true)
+        .ok_or("current session missing")?;
+    let id = current["id"].as_str().ok_or("session id missing")?;
+    let revoked = send(
+        &app,
+        Method::DELETE,
+        &format!("/auth/sessions/{id}"),
+        &[(AUTHORIZATION, &bearer)],
+        "",
+    )
+    .await?;
+    assert_eq!(revoked.status, StatusCode::OK);
+    assert_unauthorized(profile(&app, &cookie).await?);
+
+    let cookie = web_login(&app, PASSWORD).await?;
+    let forgot = send(
+        &app,
+        Method::POST,
+        "/auth/password/forgot",
+        &[],
+        &json!({"email": EMAIL}).to_string(),
+    )
+    .await?;
+    assert_eq!(forgot.status, StatusCode::OK);
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), mail.recv())
+        .await?
+        .ok_or("reset mail missing")?;
+    let common::RecordedMail::Reset { link, .. } = message else {
+        return Err("expected reset mail".into());
+    };
+    let (_, token) = link.split_once("token=").ok_or("reset token missing")?;
+    let reply = send(
+        &app,
+        Method::POST,
+        "/auth/password/reset",
+        &[],
+        &json!({"token": token, "password": NEW_PASSWORD}).to_string(),
+    )
+    .await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_unauthorized(profile(&app, &cookie).await?);
+
+    let cookie = web_login(&app, NEW_PASSWORD).await?;
+    kit.set_password(EMAIL, PASSWORD).await?;
+    assert_unauthorized(profile(&app, &cookie).await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn web_sessions_count_toward_the_session_limit(pool: PgPool) -> TestResult {
+    let mut config = web_config();
+    config.limits.auth_per_minute = 200;
+    let app = app(&setup(&pool, config).await?);
+    let oldest = web_login(&app, PASSWORD).await?;
+    let bearer = bearer_login(&app).await?;
+    for _ in 0..98 {
+        bearer_login(&app).await?;
+    }
+    assert_eq!(profile(&app, &oldest).await?.status, StatusCode::OK);
+    let newest = web_login(&app, PASSWORD).await?;
+    assert_unauthorized(profile(&app, &oldest).await?);
+    let list = send(
+        &app,
+        Method::GET,
+        "/auth/sessions",
+        &[(COOKIE, &newest)],
+        "",
+    )
+    .await?;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(list.body["data"].as_array().map(Vec::len), Some(100));
+    let list = send(
+        &app,
+        Method::GET,
+        "/auth/sessions",
+        &[(AUTHORIZATION, &bearer)],
+        "",
+    )
+    .await?;
+    assert_eq!(list.status, StatusCode::OK);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn cookie_permissions_follow_the_role(pool: PgPool) -> TestResult {
+    let app = app(&setup(&pool, web_config()).await?);
+    let cookie = web_login(&app, PASSWORD).await?;
+    let headers = [(COOKIE, cookie.as_str())];
+    let reply = send(&app, Method::GET, "/users", &headers, "").await?;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.body["error"][0]["code"], "forbidden");
+    let permission = common::insert_permission(&pool, "users", "list", "List users").await?;
+    common::grant_permission(&pool, USER, permission).await?;
+    let reply = send(&app, Method::GET, "/users", &headers, "").await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn redis_failure_is_unavailable_not_signed_out(pool: PgPool) -> TestResult {
+    let config = web_config();
+    let online = app(&setup(&pool, config.clone()).await?);
+    let cookie = web_login(&online, PASSWORD).await?;
+    let offline = app(&Kit::new(config, pool, common::unavailable_redis()?, None)?);
+    let reply = profile(&offline, &cookie).await?;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!reply.headers.contains_key(SET_COOKIE));
+    let reply = login(&offline, WEB_LOGIN, Some(ORIGIN_URL), EMAIL, PASSWORD).await?;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!reply.headers.contains_key(SET_COOKIE));
+    let reply = login(&offline, WEB_LOGIN, Some(WRONG_ORIGIN), EMAIL, PASSWORD).await?;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn web_login_racing_password_change_leaves_old_cookies_rejected(pool: PgPool) -> TestResult {
+    let app = app(&setup(&pool, web_config()).await?);
+    let cookie = web_login(&app, PASSWORD).await?;
+    let headers = [(COOKIE, cookie.as_str()), (ORIGIN, ORIGIN_URL)];
+    let body = password_change(PASSWORD, NEW_PASSWORD);
+    let (raced, changed) = tokio::join!(
+        login(&app, WEB_LOGIN, Some(ORIGIN_URL), EMAIL, PASSWORD),
+        send(&app, Method::PUT, CHANGE_PASSWORD, &headers, &body)
+    );
+    let raced = raced?;
+    let renewed = cookie_from(&changed?)?;
+    if raced.status == StatusCode::OK {
+        assert_unauthorized(profile(&app, &cookie_from(&raced)?).await?);
+    } else {
+        assert_eq!(raced.status, StatusCode::UNAUTHORIZED);
+        assert!(!raced.headers.contains_key(SET_COOKIE));
+    }
+    assert_eq!(profile(&app, &renewed).await?.status, StatusCode::OK);
+
+    // Simulate a stale record written after password-change revocation.
+    sqlx::query("UPDATE users SET auth_version = auth_version + 1 WHERE email = $1")
+        .bind(EMAIL)
+        .execute(&pool)
+        .await?;
+    assert_unauthorized(profile(&app, &renewed).await?);
+    Ok(())
+}

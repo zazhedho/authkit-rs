@@ -58,7 +58,6 @@ impl Web {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
     pub(crate) fn set_cookie(&self, token: &RefreshToken) -> Result<HeaderValue, Error> {
         let secure = if self.secure { "; Secure" } else { "" };
         let mut value = HeaderValue::from_str(&format!(
@@ -71,7 +70,6 @@ impl Web {
         Ok(value)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
     pub(crate) fn clear_cookie(&self) -> HeaderValue {
         HeaderValue::from_static(if self.secure {
             "__Host-authkit=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
@@ -80,7 +78,6 @@ impl Web {
         })
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
     pub(crate) fn token(&self, headers: &HeaderMap) -> Option<RefreshToken> {
         let mut value = None;
         let cookie_name = self.cookie_name().as_bytes();
@@ -100,8 +97,16 @@ impl Web {
         RefreshToken::parse(std::str::from_utf8(value?).ok()?)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
-    pub(crate) fn same_origin(&self, headers: &HeaderMap) -> bool {
+    pub(crate) fn check_origin(&self, headers: &HeaderMap) -> Result<(), Error> {
+        if !self.same_origin(headers) {
+            return Err(Error::Forbidden(
+                "The request origin does not match the configured web origin",
+            ));
+        }
+        Ok(())
+    }
+
+    fn same_origin(&self, headers: &HeaderMap) -> bool {
         let mut origins = headers.get_all(ORIGIN).iter();
         origins.next() == Some(&self.origin) && origins.next().is_none()
     }

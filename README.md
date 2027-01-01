@@ -7,10 +7,11 @@ server startup, and its other migrations.
 ## Install
 
 Use SQLx 0.9, Redis 1.x, and axum 0.8. Their pool, connection-manager, and router types cross the library boundary.
+After the release tag is published, use the Git dependency below.
 
 ```toml
 [dependencies]
-authkit = { git = "https://github.com/zazhedho/authkit-rs", tag = "v0.1.0" }
+authkit = { git = "https://github.com/zazhedho/authkit-rs", tag = "v0.2.0" }
 axum = { version = "0.8", features = ["http1", "json", "tokio"] }
 redis = { version = "1", default-features = false, features = ["connection-manager", "tokio-comp"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
@@ -126,6 +127,7 @@ connection manager, and optional mailer to `Kit::new`.
 | `app_name`, `jwt_secret` | Required by `Config::new`; name cannot be blank and secret needs at least 32 characters |
 | `registration` | `OpenWithOtp` |
 | `password_reset_url` | `None`; required when a mailer is installed |
+| `web_origin` | `None`; set to the browser's exact origin to enable cookie sessions |
 | `trusted_proxies` | Empty |
 | `access_ttl` | 15 minutes |
 | `refresh_ttl` | 7 days |
@@ -140,6 +142,7 @@ connection manager, and optional mailer to `Kit::new`.
 
 `Kit::new` rejects a blank app name, short JWT secret, invalid reset URL, missing mailer for `OpenWithOtp`, or a
 mailer without a reset URL. `password_reset_url` must be an absolute HTTP or HTTPS URL without a fragment.
+An invalid `web_origin` also fails setup.
 `Registration::Open` lets anyone register an address they do not own and reveals which addresses are taken, so prefer
 `OpenWithOtp`.
 
@@ -151,7 +154,8 @@ protected routes return 503. Authenticated requests check both Redis and Postgre
 Access tokens are checked against the current Redis session, PostgreSQL user, and auth version on every protected
 request. Password or session changes revoke them immediately. Run only one refresh request at a time: reusing a refresh
 token ends that session.
-Authkit keeps up to 100 active sessions per user. Creating another ends the session with the earliest login time.
+Authkit keeps up to 100 active sessions per user across bearer and cookie sessions. Creating another ends the
+session with the earliest login time.
 
 Password hashing uses a bounded number of workers. Requests that do not get a hashing permit within 5 seconds receive
 the standard 503 service-unavailable response.
@@ -171,14 +175,15 @@ role and user creation also return 201. Other successful routes return 200.
 |---|---|
 | `POST /auth/register/otp` | Public; only with `OpenWithOtp` |
 | `POST /auth/register` | Public; `Open` or `OpenWithOtp` |
-| `POST /auth/login` | Public |
+| `POST /auth/login` | Public; returns bearer and refresh tokens |
+| `POST /auth/web/login` | Public; requires the configured `web_origin` and sets a session cookie |
 | `POST /auth/refresh` | Public; one refresh at a time per session |
 | `POST /auth/password/forgot` | Public; only when a mailer is installed |
 | `POST /auth/password/reset` | Public; only when a mailer is installed |
-| `POST /auth/logout` | Signed in; ends the current session |
+| `POST /auth/logout` | Signed in; ends the current session and clears the cookie when used |
 | `GET /auth/me` | Signed in |
 | `PUT /auth/me` | Signed in; updates the name |
-| `PUT /auth/password` | Signed in; changes the password and returns new tokens |
+| `PUT /auth/password` | Signed in; changes the password and issues a new session of the same kind |
 | `GET /auth/sessions` | Signed in |
 | `DELETE /auth/sessions/{id}` | Signed in; ends one session |
 | `DELETE /auth/sessions` | Signed in; ends other sessions |
@@ -201,6 +206,29 @@ existing email returns 409. Deleting a user returns 200 even when Redis cannot r
 
 Unknown routes and unsupported methods are the host application's job. Configure `fallback` and
 `method_not_allowed_fallback` on the host router, as in the setup example.
+
+## Browser sessions
+
+Use a cookie session for browser pages served from the same origin as the API. Set
+`config.web_origin = Some("https://app.example.com".to_owned())` to enable it. Use the exact browser origin, including
+any non-default port. Supply the scheme and host without a path, trailing slash, query, or fragment. The host must
+serve the pages and API on that same origin. Keep credentialed CORS disabled.
+
+Send the same JSON credentials as `POST /auth/login` to `POST /auth/web/login`. Both routes share the same attempt
+limits. The browser login requires exactly one matching `Origin` header before it counts an attempt. It sends the
+`__Host-authkit` cookie with `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, and `Max-Age` set to
+`session_max_ttl` in seconds. The cookie has no `Domain` attribute. For local development with
+`http://localhost[:port]`, the cookie is named `authkit` and omits `Secure`.
+
+Protected requests use bearer authentication whenever an `Authorization` header is present. Otherwise they can use the
+cookie. Cookie-authenticated `GET` and `HEAD` requests can omit `Origin`. All other methods require exactly one
+matching `Origin` header. Missing or different origins on these cookie requests return 403.
+
+Redis expires the session after `refresh_ttl` of inactivity (7 days by default) or `session_max_ttl` since login
+(30 days by default). Browser login returns an empty success envelope and the cookie. The browser can keep making
+requests with the same cookie until the session expires. Sign out with `POST /auth/logout`. Changing the password
+revokes other sessions and renews the current session with a new cookie when a cookie authenticated the request.
+Responses that set or clear the cookie use `Cache-Control: no-store`.
 
 ## Guards and permissions
 
