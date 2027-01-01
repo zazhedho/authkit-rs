@@ -83,10 +83,12 @@ impl Web {
     #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
     pub(crate) fn token(&self, headers: &HeaderMap) -> Option<RefreshToken> {
         let mut value = None;
+        let cookie_name = self.cookie_name().as_bytes();
         for header in headers.get_all(COOKIE) {
-            for pair in header.to_str().ok()?.split(';') {
-                if let Some((name, candidate)) = pair.trim().split_once('=')
-                    && name.trim_end() == self.cookie_name()
+            for pair in header.as_bytes().split(|&byte| byte == b';') {
+                let mut parts = pair.trim_ascii().splitn(2, |&byte| byte == b'=');
+                if let (Some(name), Some(candidate)) = (parts.next(), parts.next())
+                    && name.trim_ascii_end() == cookie_name
                 {
                     if value.is_some() {
                         return None;
@@ -95,7 +97,7 @@ impl Web {
                 }
             }
         }
-        RefreshToken::parse(value?)
+        RefreshToken::parse(std::str::from_utf8(value?).ok()?)
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
@@ -130,9 +132,9 @@ fn valid_host(host: &str) -> bool {
     }
     domain.split('.').all(|label| {
         !label.is_empty()
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            && label.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
     })
 }
 
@@ -164,6 +166,7 @@ mod tests {
         for origin in [
             HTTPS,
             "https://a.test:8443",
+            "https://app_preview.a.test",
             "http://localhost",
             LOCAL,
             "https://127.0.0.1",
@@ -277,6 +280,29 @@ mod tests {
             local.token(&headers).map(|value| value.to_string()),
             Some(token)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_foreign_cookies_do_not_hide_the_session() -> TestResult {
+        let web = Web::new(HTTPS, TTL).ok_or("valid HTTPS origin rejected")?;
+        let token = token().to_string();
+        let mut headers = HeaderMap::new();
+        let mut mixed = b"foreign=\xff; ".to_vec();
+        mixed.extend_from_slice(format!("__Host-authkit={token}").as_bytes());
+        headers.insert(COOKIE, HeaderValue::from_bytes(&mixed)?);
+        headers.append(COOKIE, HeaderValue::from_bytes(b"other=\xff")?);
+        assert!(
+            web.token(&headers)
+                .is_some_and(|value| value.to_string() == token)
+        );
+
+        let invalid = HeaderValue::from_bytes(b"__Host-authkit=\xff")?;
+        headers.append(COOKIE, invalid.clone());
+        assert!(web.token(&headers).is_none());
+
+        headers.insert(COOKIE, invalid);
+        assert!(web.token(&headers).is_none());
         Ok(())
     }
 
