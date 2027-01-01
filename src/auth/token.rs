@@ -122,6 +122,10 @@ impl RefreshToken {
     pub(crate) fn hash(&self) -> String {
         hex_digest(Sha256::digest(self.to_string().as_bytes()))
     }
+
+    pub(crate) fn web_hash(&self) -> String {
+        hex_digest(Sha256::digest(format!("web:{self}")))
+    }
 }
 
 impl Clone for RefreshToken {

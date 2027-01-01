@@ -40,14 +40,20 @@ if redis.call('SCARD', KEYS[2]) >= maximum then
     end
   end
 end
+-- Web creation and touch use the same clock as Redis expiry.
+local now = ARGV[6]
+if now == '' then
+  local time = redis.call('TIME')
+  now = time[1] * 1000 + math.floor(time[2] / 1000)
+end
 redis.call('HSET', KEYS[1],
   'user_id', ARGV[1],
   'ver', ARGV[2],
   'refresh', ARGV[3],
   'ip', ARGV[4],
   'user_agent', ARGV[5],
-  'login_at', ARGV[6],
-  'last_activity', ARGV[6])
+  'login_at', now,
+  'last_activity', now)
 redis.call('PEXPIRE', KEYS[1], math.min(tonumber(ARGV[7]), tonumber(ARGV[8])))
 redis.call('SADD', KEYS[2], ARGV[11])
 redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[8]))
@@ -85,6 +91,22 @@ local last = tonumber(s[3])
 local now = tonumber(ARGV[3])
 if not last or not now or now - last <= 60000 then return 0 end
 redis.call('HSET', KEYS[1], 'last_activity', ARGV[3])
+return 1
+"#;
+
+const TOUCH_WEB_SESSION: &str = r#"
+local s = redis.call('HMGET', KEYS[1], 'user_id', 'ver', 'refresh', 'login_at', 'last_activity')
+if s[1] ~= ARGV[1] or s[2] ~= ARGV[2] or s[3] ~= ARGV[3] then return 0 end
+local login_at = tonumber(s[4])
+local last_activity = tonumber(s[5])
+if not login_at or not last_activity then return 0 end
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local deadline = login_at + tonumber(ARGV[5])
+if deadline <= now then redis.call('DEL', KEYS[1]) return 0 end
+if now - last_activity <= 60000 then return 0 end
+redis.call('HSET', KEYS[1], 'last_activity', now)
+redis.call('PEXPIREAT', KEYS[1], math.min(deadline, now + tonumber(ARGV[4])))
 return 1
 "#;
 
@@ -128,6 +150,7 @@ pub(crate) struct Session {
     pub id: Uuid,
     pub user_id: Uuid,
     pub ver: i64,
+    secret_hash: String,
     pub ip: IpAddr,
     pub user_agent: String,
     pub login_at: i64,
@@ -170,28 +193,51 @@ impl Sessions {
         ver: i64,
         client: &ClientInfo,
     ) -> Result<(Uuid, RefreshToken), Error> {
+        self.create_with_hash(user, ver, client, RefreshToken::hash, Some(now_ms()?))
+            .await
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
+    pub(crate) async fn create_web(
+        &self,
+        user: Uuid,
+        ver: i64,
+        client: &ClientInfo,
+    ) -> Result<(Uuid, RefreshToken), Error> {
+        self.create_with_hash(user, ver, client, RefreshToken::web_hash, None)
+            .await
+    }
+
+    async fn create_with_hash(
+        &self,
+        user: Uuid,
+        ver: i64,
+        client: &ClientInfo,
+        hash: fn(&RefreshToken) -> String,
+        now: Option<i64>,
+    ) -> Result<(Uuid, RefreshToken), Error> {
         let user_agent: String = client
             .user_agent
             .chars()
             .take(MAX_USER_AGENT_CHARS)
             .collect();
-        let now = now_ms()?;
+        let now = now.map(|now| now.to_string()).unwrap_or_default();
         let refresh_ttl = duration_ms(self.refresh_ttl)?;
         let session_max_ttl = duration_ms(self.session_max_ttl)?;
         let mut connection = self.redis.clone();
 
         for _ in 0..CREATE_ATTEMPTS {
             let (sid, secret) = random_material()?;
-            let refresh = RefreshToken::from_secret(sid, secret);
+            let token = RefreshToken::from_secret(sid, secret);
             let status: i64 = Script::new(CREATE_SESSION)
                 .key(session_key(&self.app_name, sid))
                 .key(user_sessions_key(&self.app_name, user))
                 .arg(user.to_string())
                 .arg(ver)
-                .arg(refresh.hash())
+                .arg(hash(&token))
                 .arg(client.ip.to_string())
                 .arg(&user_agent)
-                .arg(now)
+                .arg(&now)
                 .arg(refresh_ttl)
                 .arg(session_max_ttl)
                 .arg(format!("{}:auth:session:", self.app_name))
@@ -200,7 +246,7 @@ impl Sessions {
                 .invoke_async(&mut connection)
                 .await?;
             match status {
-                1 => return Ok((sid, refresh)),
+                1 => return Ok((sid, token)),
                 0 => {}
                 _ => return Err(internal_error("unexpected session creation result")),
             }
@@ -265,11 +311,20 @@ impl Sessions {
             id: sid,
             user_id,
             ver,
+            secret_hash: fields[2].to_owned(),
             ip,
             user_agent: fields[4].to_owned(),
             login_at,
             last_activity,
         }))
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
+    pub(crate) async fn get_web(&self, token: &RefreshToken) -> Result<Option<Session>, Error> {
+        Ok(self
+            .get(token.sid)
+            .await?
+            .filter(|session| session.secret_hash == token.web_hash()))
     }
 
     pub(crate) async fn rotate(&self, token: &RefreshToken) -> Result<Rotation, Error> {
@@ -325,6 +380,24 @@ impl Sessions {
         match status {
             0 | 1 => Ok(()),
             _ => Err(internal_error("unexpected session touch result")),
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by web login"))]
+    pub(crate) async fn touch_web(&self, session: &Session) -> Result<(), Error> {
+        let mut connection = self.redis.clone();
+        let status: i64 = Script::new(TOUCH_WEB_SESSION)
+            .key(session_key(&self.app_name, session.id))
+            .arg(session.user_id.to_string())
+            .arg(session.ver)
+            .arg(&session.secret_hash)
+            .arg(duration_ms(self.refresh_ttl)?)
+            .arg(duration_ms(self.session_max_ttl)?)
+            .invoke_async(&mut connection)
+            .await?;
+        match status {
+            0 | 1 => Ok(()),
+            _ => Err(internal_error("unexpected web session touch result")),
         }
     }
 
@@ -456,10 +529,11 @@ mod tests {
     use redis::aio::{ConnectionManager, ConnectionManagerConfig};
     use uuid::Uuid;
 
-    use crate::config::Config;
+    use crate::{auth::token::RefreshToken, config::Config};
 
     use super::{
-        ClientInfo, MAX_SESSIONS_PER_USER, Rotation, Sessions, session_key, user_sessions_key,
+        ClientInfo, MAX_SESSIONS_PER_USER, RefreshCheck, Rotation, Sessions, session_key,
+        user_sessions_key,
     };
     use tokio::task::JoinSet;
 
@@ -555,6 +629,296 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|duration| i64::try_from(duration.as_millis()).unwrap_or_default())
             .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn web_session_survives_concurrent_use() -> TestResult {
+        let context = context().await?;
+        let user = Uuid::from_u128(1);
+        let (sid, token) = context
+            .sessions
+            .create_web(user, 3, &client_info("browser"))
+            .await?;
+        let mut tasks = JoinSet::new();
+        for _ in 0..20 {
+            let sessions = context.sessions.clone();
+            let token = token.clone();
+            tasks.spawn(async move { sessions.get_web(&token).await });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert!(result??.is_some_and(|session| session.id == sid));
+        }
+        assert!(context.sessions.get_web(&token).await?.is_some());
+        let listed = context.sessions.list(user).await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, sid);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_and_refresh_secrets_are_not_interchangeable() -> TestResult {
+        let context = context().await?;
+        let user = Uuid::from_u128(1);
+        let (_, web) = context
+            .sessions
+            .create_web(user, 1, &client_info("browser"))
+            .await?;
+        let (_, refresh) = context
+            .sessions
+            .create(user, 1, &client_info("bearer"))
+            .await?;
+
+        assert!(!matches!(
+            context.sessions.check_refresh(&web).await?,
+            RefreshCheck::Valid
+        ));
+        assert!(context.sessions.get_web(&refresh).await?.is_none());
+        assert!(matches!(
+            context.sessions.rotate(&refresh).await?,
+            Rotation::Rotated(_)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrong_web_secret_keeps_the_session() -> TestResult {
+        let context = context().await?;
+        let user = Uuid::from_u128(1);
+        let (sid, token) = context
+            .sessions
+            .create_web(user, 1, &client_info("browser"))
+            .await?;
+        let wrong = RefreshToken::from_secret(sid, [0; 32]);
+
+        assert!(context.sessions.get_web(&wrong).await?.is_none());
+        assert!(context.sessions.get_web(&token).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_session_idle_limit_slides_to_the_maximum() -> TestResult {
+        let context = context().await?;
+        let mut config = Config::new(&context.app_name, "x".repeat(32));
+        config.refresh_ttl = Duration::from_secs(10 * 60);
+        config.session_max_ttl = Duration::from_secs(15 * 60);
+        let sessions = Sessions::new(&config, context.redis.clone());
+        let (sid, token) = sessions
+            .create_web(Uuid::from_u128(1), 1, &client_info("browser"))
+            .await?;
+        let session = sessions
+            .get_web(&token)
+            .await?
+            .ok_or_else(|| std::io::Error::other("web session was not readable"))?;
+        let key = session_key(&context.app_name, sid);
+        let mut redis = context.redis.clone();
+
+        redis::cmd("PEXPIRE")
+            .arg(&key)
+            .arg(480_000)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        let before: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        sessions.touch_web(&session).await?;
+        let after: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        assert_eq!(after, before);
+
+        let stale = session.login_at - 120_000;
+        redis::cmd("HSET")
+            .arg(&key)
+            .arg("last_activity")
+            .arg(stale)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        sessions.touch_web(&session).await?;
+        let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
+        assert!(ttl > 540_000 && ttl <= 600_000);
+        let updated: i64 = redis::cmd("HGET")
+            .arg(&key)
+            .arg("last_activity")
+            .query_async(&mut redis)
+            .await?;
+        assert!(updated > stale);
+
+        redis::cmd("HSET")
+            .arg(&key)
+            .arg("login_at")
+            .arg(session.login_at - 14 * 60_000)
+            .arg("last_activity")
+            .arg(stale)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        sessions.touch_web(&session).await?;
+        let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
+        assert!(ttl > 0 && ttl <= 60_000);
+
+        redis::cmd("HSET")
+            .arg(&key)
+            .arg("login_at")
+            .arg(session.login_at - 16 * 60_000)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        sessions.touch_web(&session).await?;
+        let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
+        assert_eq!(ttl, -2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bearer_touch_does_not_extend_the_session() -> TestResult {
+        let context = context().await?;
+        let (sid, _) = context
+            .sessions
+            .create(Uuid::from_u128(1), 1, &client_info("bearer"))
+            .await?;
+        let session = context
+            .sessions
+            .get(sid)
+            .await?
+            .ok_or_else(|| std::io::Error::other("bearer session was not readable"))?;
+        let key = session_key(&context.app_name, sid);
+        let mut redis = context.redis.clone();
+        let stale = now_ms() - 120_000;
+        redis::cmd("HSET")
+            .arg(&key)
+            .arg("last_activity")
+            .arg(stale)
+            .query_async::<i64>(&mut redis)
+            .await?;
+
+        let before: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
+        context.sessions.touch(&session).await?;
+        let after: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
+        let updated: i64 = redis::cmd("HGET")
+            .arg(&key)
+            .arg("last_activity")
+            .query_async(&mut redis)
+            .await?;
+        assert!(after > 0 && after <= before);
+        assert!(updated > stale);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redis_holds_only_the_hash() -> TestResult {
+        use sha2::{Digest, Sha256};
+
+        let context = context().await?;
+        let (sid, token) = context
+            .sessions
+            .create_web(Uuid::from_u128(1), 1, &client_info("browser"))
+            .await?;
+        let mut redis = context.redis.clone();
+        let fields: Vec<(String, String)> = redis::cmd("HGETALL")
+            .arg(session_key(&context.app_name, sid))
+            .query_async(&mut redis)
+            .await?;
+        let expected: String = Sha256::digest(format!("web:{token}"))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(
+            fields
+                .iter()
+                .any(|(field, value)| field == "refresh" && value == &expected)
+        );
+        let encoded = token.to_string();
+        let (_, secret) = encoded
+            .split_once('.')
+            .ok_or_else(|| std::io::Error::other("expected an encoded token secret"))?;
+        assert!(
+            fields
+                .iter()
+                .all(|(field, value)| !field.contains(secret) && !value.contains(secret))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_touch_cannot_restore_deleted_or_expired_sessions() -> TestResult {
+        let context = context().await?;
+        let user = Uuid::from_u128(1);
+        let mut redis = context.redis.clone();
+
+        for expire in [false, true] {
+            let (sid, token) = context
+                .sessions
+                .create_web(user, 1, &client_info("browser"))
+                .await?;
+            let key = session_key(&context.app_name, sid);
+            redis::cmd("HSET")
+                .arg(&key)
+                .arg("last_activity")
+                .arg(now_ms() - 120_000)
+                .query_async::<i64>(&mut redis)
+                .await?;
+            let session = context
+                .sessions
+                .get_web(&token)
+                .await?
+                .ok_or_else(|| std::io::Error::other("web session was not readable"))?;
+
+            if expire {
+                redis::cmd("PEXPIRE")
+                    .arg(&key)
+                    .arg(25)
+                    .query_async::<i64>(&mut redis)
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            } else {
+                let (deleted, touched) = tokio::join!(
+                    context.sessions.delete(user, sid),
+                    context.sessions.touch_web(&session)
+                );
+                assert!(deleted?);
+                touched?;
+            }
+            context.sessions.touch_web(&session).await?;
+            let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
+            assert_eq!(ttl, -2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_and_bearer_sessions_share_the_per_user_limit() -> TestResult {
+        let context = context().await?;
+        let user = Uuid::from_u128(1);
+        let (oldest, web) = context
+            .sessions
+            .create_web(user, 1, &client_info("oldest"))
+            .await?;
+        let mut redis = context.redis.clone();
+        redis::cmd("HSET")
+            .arg(session_key(&context.app_name, oldest))
+            .arg("login_at")
+            .arg(1)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        for _ in 0..MAX_SESSIONS_PER_USER - 1 {
+            context
+                .sessions
+                .create(user, 1, &client_info("bearer"))
+                .await?;
+        }
+        let (_, newest) = context
+            .sessions
+            .create_web(user, 1, &client_info("newest"))
+            .await?;
+        assert_eq!(
+            context.sessions.list(user).await?.len(),
+            MAX_SESSIONS_PER_USER
+        );
+        assert!(context.sessions.get_web(&web).await?.is_none());
+        assert!(context.sessions.get_web(&newest).await?.is_some());
+        context.sessions.delete_all(user, None).await?;
+        assert!(context.sessions.get_web(&newest).await?.is_none());
+        Ok(())
     }
 
     #[tokio::test]
