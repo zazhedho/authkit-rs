@@ -106,11 +106,12 @@ local last_activity = tonumber(s[5])
 if not login_at or not last_activity then return 0 end
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local idle_ttl = tonumber(ARGV[4])
 local deadline = login_at + tonumber(ARGV[5])
 if deadline <= now then redis.call('DEL', KEYS[1]) return 0 end
-if now - last_activity <= 60000 then return 0 end
+if now - last_activity <= math.min(60000, idle_ttl / 2) then return 0 end
 redis.call('HSET', KEYS[1], 'last_activity', now)
-redis.call('PEXPIREAT', KEYS[1], math.min(deadline, now + tonumber(ARGV[4])))
+redis.call('PEXPIREAT', KEYS[1], math.min(deadline, now + idle_ttl))
 return 1
 "#;
 
@@ -814,6 +815,56 @@ mod tests {
         sessions.touch_web(&session).await?;
         let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut redis).await?;
         assert_eq!(ttl, -2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_session_with_a_short_idle_limit_renews_after_half_the_limit() -> TestResult {
+        let context = context().await?;
+        let mut config = Config::new(&context.app_name, "x".repeat(32));
+        config.refresh_ttl = Duration::from_secs(40);
+        let mut redis = context.redis;
+        let sessions = Sessions::new(&config, redis.clone());
+        let (sid, token) = sessions
+            .create_web(Uuid::from_u128(1), 1, &client_info("browser"))
+            .await?;
+        let session = sessions
+            .get_web(&token)
+            .await?
+            .ok_or_else(|| std::io::Error::other("web session was not readable"))?;
+        let key = session_key(&context.app_name, sid);
+        redis::cmd("PEXPIRE")
+            .arg(&key)
+            .arg(15_000)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        let before: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        assert!(before > 0);
+        sessions.touch_web(&session).await?;
+        let after: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        assert_eq!(after, before);
+
+        redis::cmd("HSET")
+            .arg(&key)
+            .arg("last_activity")
+            .arg(session.login_at - 25_000)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        sessions.touch_web(&session).await?;
+        let after: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        assert!(
+            after > before,
+            "web touch did not renew the short idle expiry"
+        );
         Ok(())
     }
 

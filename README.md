@@ -207,6 +207,11 @@ existing email returns 409. Deleting a user returns 200 even when Redis cannot r
 Unknown routes and unsupported methods are the host application's job. Configure `fallback` and
 `method_not_allowed_fallback` on the host router, as in the setup example.
 
+## Upgrading from v0.1.0
+
+Add `web_origin: None` to `Config` struct literals to keep bearer-only authentication, or set it to enable browser
+sessions. Handle `SetupError::InvalidWebOrigin` in exhaustive matches on `SetupError`.
+
 ## Browser sessions
 
 Use a cookie session for browser pages served from the same origin as the API. Set

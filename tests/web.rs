@@ -1,5 +1,7 @@
 mod common;
 
+use std::time::Duration;
+
 use authkit::{Config, Kit, role::USER};
 use axum::{
     Router,
@@ -8,17 +10,25 @@ use axum::{
     http::{
         Method, Request, StatusCode,
         header::{
-            AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HeaderName, ORIGIN, SET_COOKIE,
-            WWW_AUTHENTICATE,
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, ORIGIN,
+            SET_COOKIE, WWW_AUTHENTICATE,
         },
     },
 };
-use common::{Reply, TestResult};
-use serde_json::json;
+use common::TestResult;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+    raw_body: String,
+}
 
 const ORIGIN_URL: &str = "https://keelwatch.imyourz.com";
 const WRONG_ORIGIN: &str = "https://other.imyourz.com";
@@ -67,11 +77,18 @@ async fn send(
         .insert(ConnectInfo(common::address([192, 0, 2, 73])));
     let response = app.clone().oneshot(request).await?;
     let (parts, body) = response.into_parts();
-    let body = to_bytes(body, usize::MAX).await?;
+    let bytes = to_bytes(body, usize::MAX).await?;
+    let raw_body = std::str::from_utf8(&bytes)?.to_owned();
+    let body = if raw_body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&raw_body).map_err(|_| "response body is not valid JSON")?
+    };
     Ok(Reply {
         status: parts.status,
         headers: parts.headers,
-        body: serde_json::from_slice(&body).unwrap_or_default(),
+        body,
+        raw_body,
     })
 }
 
@@ -108,17 +125,27 @@ fn cookie_from(reply: &Reply) -> Result<String, TestError> {
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.headers.get_all(SET_COOKIE).iter().count(), 1);
     assert_eq!(reply.headers[CACHE_CONTROL], "no-store");
-    assert!(reply.body.get("data").is_none());
-    let body = reply.body.to_string();
-    assert!(!body.contains("access_token"));
-    assert!(!body.contains("refresh_token"));
     let cookie = reply.headers[SET_COOKIE].to_str()?;
     let (pair, attrs) = cookie.split_once("; ").ok_or("cookie lacks attributes")?;
-    let secret = pair
+    let value = pair
         .strip_prefix("__Host-authkit=")
         .ok_or("unexpected cookie name")?;
+    let (_, secret) = value.split_once('.').ok_or("cookie lacks secret")?;
     assert!(!secret.is_empty());
-    assert!(!body.contains(secret));
+    assert!(
+        !reply.raw_body.contains(value),
+        "response leaked the cookie value"
+    );
+    assert!(
+        !reply.raw_body.contains(secret),
+        "response leaked the cookie secret"
+    );
+    let log_id = reply.body["log_id"].as_str().ok_or("reply lacks log_id")?;
+    let log_id = Uuid::parse_str(log_id).map_err(|_| "reply log_id is not a UUID")?;
+    assert!(
+        reply.body == json!({"log_id": log_id, "code": 200, "status": true, "message": "success"}),
+        "expected the empty success envelope"
+    );
     for attr in [
         "Path=/",
         "Max-Age=2592000",
@@ -161,6 +188,56 @@ async fn web_login_sets_a_cookie_and_returns_no_token(pool: PgPool) -> TestResul
 }
 
 #[sqlx::test(migrations = false)]
+async fn cookie_request_extends_web_session_expiry(pool: PgPool) -> TestResult {
+    let mut config = web_config();
+    config.refresh_ttl = Duration::from_secs(60);
+    let app_name = config.app_name.clone();
+    let app = app(&setup(&pool, config).await?);
+    let cookie = web_login(&app, PASSWORD).await?;
+    let (name_and_id, _) = cookie.split_once('.').ok_or("cookie lacks session ID")?;
+    let sid = name_and_id
+        .strip_prefix("__Host-authkit=")
+        .ok_or("unexpected cookie name")?;
+    let key = format!("{app_name}:auth:session:{sid}");
+    let mut redis = common::redis().await?;
+    let login_at: i64 = redis::cmd("HGET")
+        .arg(&key)
+        .arg("login_at")
+        .query_async(&mut redis)
+        .await?;
+
+    redis::pipe()
+        .atomic()
+        .cmd("HSET")
+        .arg(&key)
+        .arg("last_activity")
+        .arg(login_at - 40_000)
+        .ignore()
+        .cmd("PEXPIRE")
+        .arg(&key)
+        .arg(20_000)
+        .ignore()
+        .query_async::<()>(&mut redis)
+        .await?;
+    let before: i64 = redis::cmd("PEXPIRETIME")
+        .arg(&key)
+        .query_async(&mut redis)
+        .await?;
+    assert!(before > 0);
+
+    assert_eq!(profile(&app, &cookie).await?.status, StatusCode::OK);
+    let after: i64 = redis::cmd("PEXPIRETIME")
+        .arg(&key)
+        .query_async(&mut redis)
+        .await?;
+    assert!(
+        after > before,
+        "authenticated request did not extend the Redis expiry"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
 async fn web_login_needs_the_exact_origin(pool: PgPool) -> TestResult {
     let mut config = web_config();
     config.limits.auth_per_minute = 5;
@@ -182,13 +259,16 @@ async fn web_login_needs_the_exact_origin(pool: PgPool) -> TestResult {
 
 #[sqlx::test(migrations = false)]
 async fn web_login_is_absent_without_web_origin(pool: PgPool) -> TestResult {
-    let app = app(&setup(&pool, common::config()).await?);
-    let reply = login(&app, WEB_LOGIN, Some(ORIGIN_URL), EMAIL, PASSWORD).await?;
+    let mut config = web_config();
+    let enabled = app(&setup(&pool, config.clone()).await?);
+    let cookie = web_login(&enabled, PASSWORD).await?;
+    assert_eq!(profile(&enabled, &cookie).await?.status, StatusCode::OK);
+
+    config.web_origin = None;
+    let disabled = app(&Kit::new(config, pool, common::redis().await?, None)?);
+    let reply = login(&disabled, WEB_LOGIN, Some(ORIGIN_URL), EMAIL, PASSWORD).await?;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    assert_unauthorized(profile(
-        &app,
-        "__Host-authkit=00000000-0000-0000-0000-000000000001.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    ).await?);
+    assert_unauthorized(profile(&disabled, &cookie).await?);
     Ok(())
 }
 
@@ -416,7 +496,7 @@ async fn web_sessions_are_listed_and_revoked_like_others(pool: PgPool) -> TestRe
     )
     .await?;
     assert_eq!(forgot.status, StatusCode::OK);
-    let message = tokio::time::timeout(std::time::Duration::from_secs(5), mail.recv())
+    let message = tokio::time::timeout(Duration::from_secs(5), mail.recv())
         .await?
         .ok_or("reset mail missing")?;
     let common::RecordedMail::Reset { link, .. } = message else {
