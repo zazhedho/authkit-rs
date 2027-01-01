@@ -48,7 +48,7 @@ enum Requirement {
     Permission(&'static str, &'static str),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub(crate) enum Credential {
     Bearer,
     Cookie,
@@ -181,17 +181,16 @@ impl Authenticator {
             return Err(Error::Unauthorized);
         }
 
-        match credential {
-            Credential::Cookie => self.sessions.touch_web(&session).await?,
-            Credential::Bearer => {
-                if let Err(error) = self.sessions.touch(&session).await {
-                    tracing::warn!(
-                        log_id = %request_id(),
-                        error = %error_chain(&error),
-                        "session activity update failed"
-                    );
-                }
-            }
+        let activity = match credential {
+            Credential::Cookie => self.sessions.touch_web(&session).await,
+            Credential::Bearer => self.sessions.touch(&session).await,
+        };
+        if let Err(error) = activity {
+            tracing::warn!(
+                log_id = %request_id(),
+                error = %error_chain(&error),
+                "session activity update failed"
+            );
         }
         Ok((Scope::from_identity(identity, session.id), credential))
     }

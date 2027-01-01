@@ -16,6 +16,7 @@ use axum::{
     },
 };
 use common::TestResult;
+use redis::{IntoConnectionInfo, aio::ConnectionManagerConfig};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -173,6 +174,14 @@ async fn profile(app: &Router, cookie: &str) -> Result<Reply, TestError> {
     send(app, Method::GET, PROFILE, &[(COOKIE, cookie)], "").await
 }
 
+fn web_session_key(app_name: &str, cookie: &str) -> Result<String, TestError> {
+    let (name_and_id, _) = cookie.split_once('.').ok_or("cookie lacks session ID")?;
+    let sid = name_and_id
+        .strip_prefix("__Host-authkit=")
+        .ok_or("unexpected cookie name")?;
+    Ok(format!("{app_name}:auth:session:{sid}"))
+}
+
 fn password_change(password: &str, new_password: &str) -> String {
     json!({"current_password": password, "new_password": new_password}).to_string()
 }
@@ -194,11 +203,7 @@ async fn cookie_request_extends_web_session_expiry(pool: PgPool) -> TestResult {
     let app_name = config.app_name.clone();
     let app = app(&setup(&pool, config).await?);
     let cookie = web_login(&app, PASSWORD).await?;
-    let (name_and_id, _) = cookie.split_once('.').ok_or("cookie lacks session ID")?;
-    let sid = name_and_id
-        .strip_prefix("__Host-authkit=")
-        .ok_or("unexpected cookie name")?;
-    let key = format!("{app_name}:auth:session:{sid}");
+    let key = web_session_key(&app_name, &cookie)?;
     let mut redis = common::redis().await?;
     let login_at: i64 = redis::cmd("HGET")
         .arg(&key)
@@ -234,6 +239,92 @@ async fn cookie_request_extends_web_session_expiry(pool: PgPool) -> TestResult {
         after > before,
         "authenticated request did not extend the Redis expiry"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn cookie_request_succeeds_when_redis_denies_the_activity_write(pool: PgPool) -> TestResult {
+    let config = web_config();
+    let online = app(&setup(&pool, config.clone()).await?);
+    let cookie = web_login(&online, PASSWORD).await?;
+    let key = web_session_key(&config.app_name, &cookie)?;
+    let mut redis = common::redis().await?;
+    let login_at: i64 = redis::cmd("HGET")
+        .arg(&key)
+        .arg("login_at")
+        .query_async(&mut redis)
+        .await?;
+    let stale = login_at - 120_000;
+    redis::cmd("HSET")
+        .arg(&key)
+        .arg("last_activity")
+        .arg(stale)
+        .query_async::<()>(&mut redis)
+        .await?;
+
+    let user = format!("{}-read-only", config.app_name);
+    let password = Uuid::new_v4().to_string();
+    let connection = std::env::var("AUTHKIT_TEST_REDIS_URL")?.into_connection_info()?;
+    let settings = connection
+        .redis_settings()
+        .clone()
+        .set_username(&user)
+        .set_password(&password);
+    let client = redis::Client::open(connection.set_redis_settings(settings))?;
+    let acl_user = user.clone();
+    let acl_key = key.clone();
+    let mut admin = redis.clone();
+    let request = tokio::spawn(async move {
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&acl_user)
+            .arg("on")
+            .arg(format!(">{password}"))
+            .arg(format!("~{acl_key}"))
+            .arg(&[
+                "+ping",
+                "+hello",
+                "+select",
+                "+client|setinfo",
+                "+hmget",
+                "+evalsha",
+                "+script|load",
+                "+time",
+            ])
+            .query_async::<()>(&mut admin)
+            .await?;
+        let mut read_only = client
+            .get_connection_manager_with_config(
+                ConnectionManagerConfig::new().set_response_timeout(Some(Duration::from_secs(30))),
+            )
+            .await?;
+        let activity: Vec<i64> = redis::cmd("HMGET")
+            .arg(&acl_key)
+            .arg("last_activity")
+            .query_async(&mut read_only)
+            .await?;
+        assert_eq!(activity, [stale]);
+        let app = app(&Kit::new(config, pool, read_only, None)?);
+        profile(&app, &cookie).await
+    })
+    .await;
+
+    // Delete the temporary user before propagating a request error or panic.
+    let deleted: i64 = redis::cmd("ACL")
+        .arg("DELUSER")
+        .arg(&user)
+        .query_async(&mut redis)
+        .await?;
+    let reply = request??;
+    assert_eq!(deleted, 1);
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body["data"]["email"], EMAIL);
+    let activity: i64 = redis::cmd("HGET")
+        .arg(&key)
+        .arg("last_activity")
+        .query_async(&mut redis)
+        .await?;
+    assert_eq!(activity, stale);
     Ok(())
 }
 

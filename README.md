@@ -215,19 +215,31 @@ sessions. Handle `SetupError::InvalidWebOrigin` in exhaustive matches on `SetupE
 ## Browser sessions
 
 Use a cookie session for browser pages served from the same origin as the API. Set
-`config.web_origin = Some("https://app.example.com".to_owned())` to enable it. Use the exact browser origin, including
-any non-default port. Supply the scheme and host without a path, trailing slash, query, or fragment. The host must
-serve the pages and API on that same origin. Keep credentialed CORS disabled.
+`config.web_origin = Some("https://app.example.com".to_owned())` to enable it. Pass `None` when the setting is unset.
+An empty string fails setup. Use the exact browser origin, including any non-default port. Supply the scheme and host
+without a path, trailing slash, query, or fragment. The host must serve the pages and API on that same origin. Keep
+credentialed CORS disabled.
 
 Send the same JSON credentials as `POST /auth/login` to `POST /auth/web/login`. Both routes share the same attempt
 limits. The browser login requires exactly one matching `Origin` header before it counts an attempt. It sends the
 `__Host-authkit` cookie with `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, and `Max-Age` set to
-`session_max_ttl` in seconds. The cookie has no `Domain` attribute. For local development with
-`http://localhost[:port]`, the cookie is named `authkit` and omits `Secure`.
+`session_max_ttl` in seconds. The cookie has no `Domain` attribute.
+
+Plain HTTP is limited to `http://localhost[:port]`. Use HTTPS for `127.0.0.1` and LAN addresses. On HTTP localhost,
+the cookie is named `authkit` and omits `Secure`. Localhost ports share cookies, so two projects on different ports
+overwrite each other's session cookie.
 
 Protected requests use bearer authentication whenever an `Authorization` header is present. Otherwise they can use the
-cookie. Cookie-authenticated `GET` and `HEAD` requests can omit `Origin`. All other methods require exactly one
-matching `Origin` header. Missing or different origins on these cookie requests return 403.
+cookie. A proxy that adds an `Authorization: Basic …` header to cookie requests causes those requests to return 401.
+
+The guard skips the `Origin` check on `GET` and `HEAD`. Keep those handlers read-only. For cookie-authenticated
+requests using other methods, the guard requires exactly one matching `Origin` header. Missing or different origins
+return 403. A WebSocket handshake is a `GET`. CORS does not apply, and a same-site sibling subdomain can initiate a
+handshake that carries the session cookie. Require exactly one `Origin` matching `web_origin` in the WebSocket handler
+before upgrading.
+
+Send `Cache-Control: no-store` on authenticated API replies. Shared caches apply special restrictions to
+`Authorization`, so cookie-authenticated replies need explicit cache controls.
 
 Redis expires the session after `refresh_ttl` of inactivity (7 days by default) or `session_max_ttl` since login
 (30 days by default). Browser login returns an empty success envelope and the cookie. The browser can keep making
