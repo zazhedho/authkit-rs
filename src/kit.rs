@@ -23,6 +23,7 @@ use crate::{
     http::{
         error::Error,
         guard::{AuthLayer, Authenticator},
+        web::Web,
     },
     limit::Limiter,
     password::policy::check,
@@ -37,6 +38,7 @@ pub enum SetupError {
     OtpNeedsMailer,
     MailerNeedsResetUrl,
     InvalidResetUrl,
+    InvalidWebOrigin,
 }
 
 impl fmt::Debug for SetupError {
@@ -47,6 +49,7 @@ impl fmt::Debug for SetupError {
             Self::OtpNeedsMailer => "SetupError::OtpNeedsMailer",
             Self::MailerNeedsResetUrl => "SetupError::MailerNeedsResetUrl",
             Self::InvalidResetUrl => "SetupError::InvalidResetUrl",
+            Self::InvalidWebOrigin => "SetupError::InvalidWebOrigin",
         })
     }
 }
@@ -60,6 +63,9 @@ impl fmt::Display for SetupError {
             Self::MailerNeedsResetUrl => "a mailer requires a password reset URL",
             Self::InvalidResetUrl => {
                 "password reset URL must be an absolute HTTP or HTTPS URL without a fragment"
+            }
+            Self::InvalidWebOrigin => {
+                "web origin must be a bare HTTPS origin or HTTP localhost origin"
             }
         })
     }
@@ -147,10 +153,17 @@ impl Kit {
         {
             return Err(SetupError::InvalidResetUrl);
         }
+        let web = config
+            .web_origin
+            .as_deref()
+            .map(|origin| {
+                Web::new(origin, config.session_max_ttl).ok_or(SetupError::InvalidWebOrigin)
+            })
+            .transpose()?;
         let tokens = Tokens::new(&config).map_err(|_| SetupError::ShortSecret)?;
         let sessions = Sessions::new(&config, redis.clone());
         let limiter = Limiter::new(&config, redis.clone());
-        let authenticator = Arc::new(Authenticator::new(
+        let mut authenticator = Authenticator::new(
             &config,
             tokens,
             sessions,
@@ -158,12 +171,13 @@ impl Kit {
             crate::password::hasher::Hasher::new(4),
             limiter,
             mailer,
-        ));
+        );
+        authenticator.web = web;
 
         Ok(Self {
             pool,
             redis,
-            authenticator,
+            authenticator: Arc::new(authenticator),
             warned_non_noeviction: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -369,6 +383,26 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::report_maxmemory_policy;
+
+    #[tokio::test]
+    async fn web_cookie_uses_the_kit_session_max_ttl() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{Config, Kit, Registration, auth::token::RefreshToken};
+
+        let mut config = Config::new("web-test", "x".repeat(32));
+        config.registration = Registration::Closed;
+        config.web_origin = Some("https://a.test".to_owned());
+        config.session_max_ttl = std::time::Duration::from_secs(42);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://authkit@127.0.0.1:1/authkit")?;
+        let redis = redis::Client::open("redis://127.0.0.1:1/0")?
+            .get_connection_manager_lazy(redis::aio::ConnectionManagerConfig::new())?;
+        let kit = Kit::new(config, pool, redis, None)?;
+        let web = kit.authenticator.web.as_ref().ok_or("web is missing")?;
+        let token = RefreshToken::from_secret(uuid::Uuid::nil(), [7; 32]);
+        let cookie = web.set_cookie(&token).ok().ok_or("cookie build failed")?;
+        assert!(cookie.to_str()?.contains("; Max-Age=42;"));
+        Ok(())
+    }
 
     #[test]
     fn reports_a_readable_unsafe_policy_once() {

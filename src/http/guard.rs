@@ -19,6 +19,7 @@ use crate::http::{
     error::{Error, error_chain},
     extract::{request_log_id, with_request_log_id},
     response::request_id,
+    web::Web,
 };
 use crate::user::store as user_store;
 use crate::{
@@ -65,6 +66,7 @@ pub(crate) struct Authenticator {
     pub(crate) reset_ttl: Duration,
     pub(crate) resend_cooldown: Duration,
     pub(crate) password_reset_url: Option<String>,
+    pub(crate) web: Option<Web>,
     #[cfg(feature = "testing")]
     test_mode: Option<TestMode>,
 }
@@ -113,6 +115,7 @@ impl Authenticator {
             reset_ttl: config.reset_ttl,
             resend_cooldown: config.resend_cooldown,
             password_reset_url: config.password_reset_url.clone(),
+            web: None,
             #[cfg(feature = "testing")]
             test_mode: None,
         }
