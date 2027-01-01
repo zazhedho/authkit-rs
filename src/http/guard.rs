@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::extract::Request;
-use axum::http::{HeaderMap, header::AUTHORIZATION, request::Parts};
+use axum::http::{HeaderMap, Method, header::AUTHORIZATION, request::Parts};
 use axum::response::{IntoResponse, Response};
 use ipnet::IpNet;
 use sqlx::PgPool;
@@ -19,6 +19,7 @@ use crate::http::{
     error::{Error, error_chain},
     extract::{request_log_id, with_request_log_id},
     response::request_id,
+    web::Web,
 };
 use crate::user::store as user_store;
 use crate::{
@@ -47,6 +48,12 @@ enum Requirement {
     Permission(&'static str, &'static str),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Credential {
+    Bearer,
+    Cookie,
+}
+
 pub(crate) struct Authenticator {
     pub(crate) trusted_proxies: Vec<IpNet>,
     pub(crate) tokens: Tokens,
@@ -65,6 +72,7 @@ pub(crate) struct Authenticator {
     pub(crate) reset_ttl: Duration,
     pub(crate) resend_cooldown: Duration,
     pub(crate) password_reset_url: Option<String>,
+    pub(crate) web: Option<Web>,
     #[cfg(feature = "testing")]
     test_mode: Option<TestMode>,
 }
@@ -113,6 +121,7 @@ impl Authenticator {
             reset_ttl: config.reset_ttl,
             resend_cooldown: config.resend_cooldown,
             password_reset_url: config.password_reset_url.clone(),
+            web: None,
             #[cfg(feature = "testing")]
             test_mode: None,
         }
@@ -126,40 +135,64 @@ impl Authenticator {
         });
     }
 
-    pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Scope, Error> {
+    pub(crate) fn web(&self) -> Result<&Web, Error> {
+        self.web.as_ref().ok_or(Error::Unauthorized)
+    }
+
+    pub(crate) async fn authenticate(&self, parts: &Parts) -> Result<(Scope, Credential), Error> {
         #[cfg(feature = "testing")]
         if let Some(mode) = &self.test_mode {
             return match mode {
                 TestMode::SignedOut => Err(Error::Unauthorized),
-                TestMode::SignedIn(scope) => Ok(scope.clone()),
+                TestMode::SignedIn(scope) => Ok((scope.clone(), Credential::Bearer)),
             };
         }
 
-        let token = bearer_token(headers).ok_or(Error::Unauthorized)?;
-        let claims = self.tokens.verify(token).ok_or(Error::Unauthorized)?;
-        let session = self
-            .sessions
-            .get(claims.sid)
+        let headers = &parts.headers;
+        let (session, credential) = if headers.contains_key(AUTHORIZATION) {
+            let token = bearer_token(headers).ok_or(Error::Unauthorized)?;
+            let claims = self.tokens.verify(token).ok_or(Error::Unauthorized)?;
+            let session = self
+                .sessions
+                .get(claims.sid)
+                .await?
+                .ok_or(Error::Unauthorized)?;
+            if session.user_id != claims.sub || session.ver != claims.ver {
+                return Err(Error::Unauthorized);
+            }
+            (session, Credential::Bearer)
+        } else {
+            let web = self.web()?;
+            let token = web.token(headers).ok_or(Error::Unauthorized)?;
+            if !matches!(parts.method, Method::GET | Method::HEAD) {
+                web.check_origin(headers)?;
+            }
+            let session = self
+                .sessions
+                .get_web(&token)
+                .await?
+                .ok_or(Error::Unauthorized)?;
+            (session, Credential::Cookie)
+        };
+        let identity = user_store::identity(&self.pool, session.user_id)
             .await?
             .ok_or(Error::Unauthorized)?;
-        if session.user_id != claims.sub || session.ver != claims.ver {
-            return Err(Error::Unauthorized);
-        }
-        let identity = user_store::identity(&self.pool, claims.sub)
-            .await?
-            .ok_or(Error::Unauthorized)?;
-        if identity.auth_version != claims.ver {
+        if identity.auth_version != session.ver {
             return Err(Error::Unauthorized);
         }
 
-        if let Err(error) = self.sessions.touch(&session).await {
+        let activity = match credential {
+            Credential::Cookie => self.sessions.touch_web(&session).await,
+            Credential::Bearer => self.sessions.touch(&session).await,
+        };
+        if let Err(error) = activity {
             tracing::warn!(
                 log_id = %request_id(),
                 error = %error_chain(&error),
                 "session activity update failed"
             );
         }
-        Ok(Scope::from_identity(identity, session.id))
+        Ok((Scope::from_identity(identity, session.id), credential))
     }
 }
 
@@ -173,7 +206,8 @@ pub(crate) async fn from_parts(parts: &mut Parts) -> Result<Scope, Error> {
         return Ok(scope.0.clone());
     }
 
-    let scope = authenticator.authenticate(&parts.headers).await?;
+    let (scope, credential) = authenticator.authenticate(parts).await?;
+    parts.extensions.insert(credential);
     parts.extensions.insert(CheckedScope(scope.clone()));
     Ok(scope)
 }

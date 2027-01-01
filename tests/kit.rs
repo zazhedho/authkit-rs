@@ -36,6 +36,7 @@ fn config_has_the_documented_defaults() {
     assert_eq!(config.reset_ttl, Duration::from_secs(15 * 60));
     assert_eq!(config.resend_cooldown, Duration::from_secs(60));
     assert!(config.password_reset_url.is_none());
+    assert!(config.web_origin.is_none());
     assert!(config.trusted_proxies.is_empty());
     assert_eq!(config.limits.pair_failures, 5);
     assert_eq!(config.limits.pair_window, Duration::from_secs(60));
@@ -106,6 +107,27 @@ async fn setup_rejects_each_invalid_configuration(pool: PgPool) -> TestResult {
         assert!(matches!(error, Err(SetupError::InvalidResetUrl)));
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_validates_web_origin_without_echoing_it() -> TestResult {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://authkit@127.0.0.1:1/authkit")?;
+    let redis = redis::Client::open("redis://127.0.0.1:1/0")?
+        .get_connection_manager_lazy(redis::aio::ConnectionManagerConfig::new())?;
+    let mut config = common::config();
+    let invalid = "https://a.test/private";
+    config.web_origin = Some(invalid.to_owned());
+    let error = Kit::new(config.clone(), pool.clone(), redis.clone(), None)
+        .err()
+        .ok_or("invalid web origin was accepted")?;
+    assert!(matches!(error, SetupError::InvalidWebOrigin));
+    assert!(!error.to_string().contains(invalid));
+    assert!(!format!("{error:?}").contains(invalid));
+
+    config.web_origin = Some("https://keelwatch.imyourz.com".to_owned());
+    assert!(Kit::new(config, pool, redis, None).is_ok());
     Ok(())
 }
 

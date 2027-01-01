@@ -4,6 +4,7 @@ pub(crate) mod extract;
 pub(crate) mod guard;
 pub(crate) mod handler;
 pub(crate) mod response;
+pub(crate) mod web;
 
 #[cfg(test)]
 pub(crate) mod testing {

@@ -3,7 +3,10 @@ use std::{net::IpAddr, sync::Arc};
 use axum::{
     Extension, Router,
     extract::{FromRequestParts, Request, State},
-    http::{HeaderMap, StatusCode, header::USER_AGENT},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, SET_COOKIE, USER_AGENT},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -18,7 +21,7 @@ use crate::{
         client_ip::ClientIp,
         error::Error,
         extract::Json,
-        guard::{Authenticator, signed_in},
+        guard::{Authenticator, Credential, signed_in},
         response::{request_id, success, success_empty},
     },
     limit::login_pair,
@@ -83,7 +86,7 @@ impl From<Identity> for ProfileReply {
 }
 
 pub(crate) fn routes(auth: &Authenticator) -> Router {
-    let public = Router::new()
+    let mut public = Router::new()
         .route(
             "/auth/login",
             post(login).route_layer(middleware::from_fn_with_state(LimitGroup::Auth, auth_limit)),
@@ -92,6 +95,14 @@ pub(crate) fn routes(auth: &Authenticator) -> Router {
             "/auth/refresh",
             post(refresh).route_layer(middleware::from_fn_with_state(LimitGroup::Auth, auth_limit)),
         );
+    if auth.web.is_some() {
+        public = public.route(
+            "/auth/web/login",
+            post(web_login)
+                .route_layer(middleware::from_fn_with_state(LimitGroup::Auth, auth_limit))
+                .route_layer(middleware::from_fn(web_login_origin)),
+        );
+    }
     let password = Router::new()
         .route("/auth/password", put(change_password))
         .route_layer(signed_in())
@@ -107,7 +118,7 @@ pub(crate) fn routes(auth: &Authenticator) -> Router {
         .merge(crate::password::reset::routes(auth.mailer.is_some()))
 }
 
-pub(crate) async fn start_session(
+async fn start_session(
     auth: &Authenticator,
     user_id: Uuid,
     version: i64,
@@ -128,6 +139,48 @@ async fn login(
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Result<Response, Error> {
+    let (user_id, version) = verify_login(&auth, ip, input).await?;
+    session_reply(
+        &auth,
+        user_id,
+        version,
+        &client_info(ip, &headers),
+        Credential::Bearer,
+    )
+    .await
+}
+
+async fn web_login_origin(
+    Extension(auth): Extension<Arc<Authenticator>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, Error> {
+    auth.web()?.check_origin(request.headers())?;
+    Ok(next.run(request).await)
+}
+
+async fn web_login(
+    Extension(auth): Extension<Arc<Authenticator>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(input): Json<LoginInput>,
+) -> Result<Response, Error> {
+    let (user_id, version) = verify_login(&auth, ip, input).await?;
+    session_reply(
+        &auth,
+        user_id,
+        version,
+        &client_info(ip, &headers),
+        Credential::Cookie,
+    )
+    .await
+}
+
+async fn verify_login(
+    auth: &Authenticator,
+    ip: IpAddr,
+    input: LoginInput,
+) -> Result<(Uuid, i64), Error> {
     let email = normalize_email(&input.email).map_err(|error| Error::Invalid(vec![error]))?;
     let pair = login_pair(ip, &email);
     auth.limiter.reserve(&pair, Some(&email)).await?;
@@ -155,14 +208,36 @@ async fn login(
         return Err(Error::InvalidCredentials);
     }
     auth.limiter.clear(Some(&pair), Some(&email)).await?;
-    let token = super::start_session(
-        &auth,
-        credentials.user_id,
-        credentials.auth_version,
-        &client_info(ip, &headers),
-    )
-    .await?;
-    Ok(success(StatusCode::OK, token))
+    Ok((credentials.user_id, credentials.auth_version))
+}
+
+async fn session_reply(
+    auth: &Authenticator,
+    user_id: Uuid,
+    version: i64,
+    client: &ClientInfo,
+    credential: Credential,
+) -> Result<Response, Error> {
+    match credential {
+        Credential::Bearer => {
+            let token = start_session(auth, user_id, version, client).await?;
+            Ok(success(StatusCode::OK, token))
+        }
+        Credential::Cookie => {
+            let web = auth.web()?;
+            let (_, token) = auth.sessions.create_web(user_id, version, client).await?;
+            Ok(cookie_reply(web.set_cookie(&token)?))
+        }
+    }
+}
+
+fn cookie_reply(cookie: HeaderValue) -> Response {
+    let mut response = success_empty();
+    response.headers_mut().insert(SET_COOKIE, cookie);
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn refresh(
@@ -213,12 +288,16 @@ async fn refresh(
 
 async fn logout(
     Extension(auth): Extension<Arc<Authenticator>>,
+    Extension(credential): Extension<Credential>,
     scope: Scope,
 ) -> Result<Response, Error> {
     auth.sessions
         .delete(scope.user_id, scope.session_id)
         .await?;
-    Ok(success_empty())
+    match credential {
+        Credential::Bearer => Ok(success_empty()),
+        Credential::Cookie => Ok(cookie_reply(auth.web()?.clear_cookie())),
+    }
 }
 
 async fn me(scope: Scope) -> Response {
@@ -242,6 +321,7 @@ async fn update_me(
 
 async fn change_password(
     Extension(auth): Extension<Arc<Authenticator>>,
+    Extension(credential): Extension<Credential>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
     scope: Scope,
@@ -298,9 +378,14 @@ async fn change_password(
     );
     auth.sessions.delete_all(scope.user_id, None).await?;
     auth.limiter.clear(Some(&pair), None).await?;
-    let token =
-        super::start_session(&auth, scope.user_id, version, &client_info(ip, &headers)).await?;
-    Ok(success(StatusCode::OK, token))
+    session_reply(
+        &auth,
+        scope.user_id,
+        version,
+        &client_info(ip, &headers),
+        credential,
+    )
+    .await
 }
 
 pub(crate) async fn auth_limit(
