@@ -42,9 +42,11 @@ if redis.call('SCARD', KEYS[2]) >= maximum then
 end
 -- Web creation and touch use the same clock as Redis expiry.
 local now = ARGV[6]
+local web_marker = {}
 if now == '' then
   local time = redis.call('TIME')
   now = time[1] * 1000 + math.floor(time[2] / 1000)
+  web_marker = {'web', '1'}
 end
 redis.call('HSET', KEYS[1],
   'user_id', ARGV[1],
@@ -53,7 +55,8 @@ redis.call('HSET', KEYS[1],
   'ip', ARGV[4],
   'user_agent', ARGV[5],
   'login_at', now,
-  'last_activity', now)
+  'last_activity', now,
+  unpack(web_marker))
 redis.call('PEXPIRE', KEYS[1], math.min(tonumber(ARGV[7]), tonumber(ARGV[8])))
 redis.call('SADD', KEYS[2], ARGV[11])
 redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[8]))
@@ -61,8 +64,8 @@ return 1
 "#;
 
 const ROTATE_SESSION: &str = r#"
-local s = redis.call('HMGET', KEYS[1], 'refresh', 'login_at')
-if not s[1] or not s[2] then return 0 end
+local s = redis.call('HMGET', KEYS[1], 'refresh', 'login_at', 'web')
+if s[3] or not s[1] or not s[2] then return 0 end
 if s[1] ~= ARGV[1] then redis.call('DEL', KEYS[1]) return -1 end
 local left = tonumber(s[2]) + tonumber(ARGV[5]) - tonumber(ARGV[3])
 if left <= 0 then redis.call('DEL', KEYS[1]) return 0 end
@@ -72,8 +75,8 @@ return 1
 "#;
 
 const CHECK_REFRESH: &str = r#"
-local s = redis.call('HMGET', KEYS[1], 'refresh', 'user_id')
-if not s[1] then return '0|' end
+local s = redis.call('HMGET', KEYS[1], 'refresh', 'user_id', 'web')
+if s[3] or not s[1] then return '0|' end
 local owner = s[2] or ''
 if s[1] ~= ARGV[1] then
   redis.call('DEL', KEYS[1])
@@ -95,7 +98,8 @@ return 1
 "#;
 
 const TOUCH_WEB_SESSION: &str = r#"
-local s = redis.call('HMGET', KEYS[1], 'user_id', 'ver', 'refresh', 'login_at', 'last_activity')
+local s = redis.call('HMGET', KEYS[1], 'user_id', 'ver', 'refresh', 'login_at', 'last_activity', 'web')
+if s[6] ~= '1' then return 0 end
 if s[1] ~= ARGV[1] or s[2] ~= ARGV[2] or s[3] ~= ARGV[3] then return 0 end
 local login_at = tonumber(s[4])
 local last_activity = tonumber(s[5])
@@ -151,6 +155,7 @@ pub(crate) struct Session {
     pub user_id: Uuid,
     pub ver: i64,
     secret_hash: String,
+    web: bool,
     pub ip: IpAddr,
     pub user_agent: String,
     pub login_at: i64,
@@ -266,12 +271,13 @@ impl Sessions {
             .arg("user_agent")
             .arg("login_at")
             .arg("last_activity")
+            .arg("web")
             .query_async(&mut connection)
             .await?;
-        if values.len() != 7 {
+        if values.len() != 8 {
             return Ok(None);
         }
-        let Some(fields) = values
+        let Some(fields) = values[..7]
             .iter()
             .map(|value| {
                 value
@@ -312,6 +318,7 @@ impl Sessions {
             user_id,
             ver,
             secret_hash: fields[2].to_owned(),
+            web: values[7].as_deref() == Some(b"1"),
             ip,
             user_agent: fields[4].to_owned(),
             login_at,
@@ -324,7 +331,7 @@ impl Sessions {
         Ok(self
             .get(token.sid)
             .await?
-            .filter(|session| session.secret_hash == token.web_hash()))
+            .filter(|session| session.web && session.secret_hash == token.web_hash()))
     }
 
     pub(crate) async fn rotate(&self, token: &RefreshToken) -> Result<Rotation, Error> {
@@ -659,24 +666,68 @@ mod tests {
     async fn web_and_refresh_secrets_are_not_interchangeable() -> TestResult {
         let context = context().await?;
         let user = Uuid::from_u128(1);
-        let (_, web) = context
+        let (sid, web) = context
             .sessions
             .create_web(user, 1, &client_info("browser"))
             .await?;
-        let (_, refresh) = context
+        let (bearer_sid, refresh) = context
             .sessions
             .create(user, 1, &client_info("bearer"))
             .await?;
+        let mut redis = context.redis.clone();
+        let key = session_key(&context.app_name, sid);
+        let expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await?;
+        assert!(expiry > 0);
 
-        assert!(!matches!(
-            context.sessions.check_refresh(&web).await?,
-            RefreshCheck::Valid
-        ));
+        let wrong = RefreshToken::from_secret(sid, [0; 32]);
+        for credential in [&web, &wrong] {
+            assert!(matches!(
+                context.sessions.check_refresh(credential).await?,
+                RefreshCheck::Missing
+            ));
+            assert!(matches!(
+                context.sessions.rotate(credential).await?,
+                Rotation::Missing
+            ));
+            assert!(context.sessions.get_web(&web).await?.is_some());
+            let current_expiry: i64 = redis::cmd("PEXPIRETIME")
+                .arg(&key)
+                .query_async(&mut redis)
+                .await?;
+            assert_eq!(current_expiry, expiry);
+        }
         assert!(context.sessions.get_web(&refresh).await?.is_none());
         assert!(matches!(
             context.sessions.rotate(&refresh).await?,
             Rotation::Rotated(_)
         ));
+        assert!(matches!(
+            context.sessions.check_refresh(&refresh).await?,
+            RefreshCheck::Replayed(Some(owner)) if owner == user
+        ));
+        assert!(context.sessions.get(bearer_sid).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_web_requires_the_marker() -> TestResult {
+        let context = context().await?;
+        let (sid, token) = context
+            .sessions
+            .create_web(Uuid::from_u128(1), 1, &client_info("browser"))
+            .await?;
+        let mut redis = context.redis.clone();
+        redis::cmd("HDEL")
+            .arg(session_key(&context.app_name, sid))
+            .arg("web")
+            .query_async::<i64>(&mut redis)
+            .await?;
+
+        assert!(context.sessions.get_web(&token).await?.is_none());
+        assert!(context.sessions.get(sid).await?.is_some());
         Ok(())
     }
 
@@ -851,10 +902,15 @@ mod tests {
                 .create_web(user, 1, &client_info("browser"))
                 .await?;
             let key = session_key(&context.app_name, sid);
+            let login_at: i64 = redis::cmd("HGET")
+                .arg(&key)
+                .arg("login_at")
+                .query_async(&mut redis)
+                .await?;
             redis::cmd("HSET")
                 .arg(&key)
                 .arg("last_activity")
-                .arg(now_ms() - 120_000)
+                .arg(login_at - 120_000)
                 .query_async::<i64>(&mut redis)
                 .await?;
             let session = context
